@@ -101,12 +101,25 @@ enum Service {
         var tunnelNotBefore = Date.distantPast
         var idleSince: Date?
 
-        while !ServiceControl.shared.stop {
-            Thread.sleep(forTimeInterval: 1)
-            if ServiceControl.shared.stop { break }
-            // 配置读不了就什么都不做：用默认值去「修复」只会把连接弄坏。
-            if ConfigStore.isCorrupt { continue }
+        // 配置按修改时间缓存，文件没动就不用每秒重新读盘解码。
+        var cachedConfig: AppConfig?
+        var cachedStamp: Date?
+        func currentConfig() -> AppConfig? {
+            let stamp = (try? FileManager.default.attributesOfItem(atPath: ConfigStore.file.path))?[.modificationDate] as? Date
+            if let cachedConfig, let stamp, stamp == cachedStamp { return cachedConfig }
+            if ConfigStore.isCorrupt { return nil }
             let config = ConfigStore.load()
+            cachedConfig = config
+            cachedStamp = stamp
+            return config
+        }
+
+        // 一轮检查。返回 true 表示该退出了。
+        func tick() -> Bool {
+            Thread.sleep(forTimeInterval: 1)
+            if ServiceControl.shared.stop { return true }
+            // 配置读不了就什么都不做：用默认值去「修复」只会把连接弄坏。
+            guard let config = currentConfig() else { return false }
             let now = Date()
             let vpnFlag = Engine.flag(config.vpnWatchdogFile)
             let tunnelFlag = Engine.flag(config.tunnelWatchdogFile)
@@ -117,13 +130,13 @@ enum Service {
                 if idleSince == nil { idleSince = now }
                 if let idleSince, now.timeIntervalSince(idleSince) > 3 {
                     Engine.emit(tr("守护标记已清除，后台服务退出", "Watchdog flags cleared, background service exiting"))
-                    break
+                    return true
                 }
-                continue
+                return false
             }
             idleSince = nil
             // 每秒起一次 ps 太浪费，只在真要检查的时候才看进程。
-            guard vpnDue || tunnelDue else { continue }
+            guard vpnDue || tunnelDue else { return false }
             let procs = Shell.processes()
             let shellVPN = procs.contains { Engine.isShellWatchdog($0.command, marker: "_vpn_watchdog") }
             let shellTunnel = procs.contains { Engine.isShellWatchdog($0.command, marker: "_tunnel_watchdog") }
@@ -175,6 +188,13 @@ enum Service {
                     }
                 }
             }
+            return false
+        }
+
+        // 这个循环一直不回 runloop，autorelease 对象不会自己释放，必须每轮手动清，
+        // 否则后台服务跑几天内存会涨到 GB 级。
+        while !ServiceControl.shared.stop {
+            if autoreleasepool(invoking: tick) { break }
         }
     }
 }
