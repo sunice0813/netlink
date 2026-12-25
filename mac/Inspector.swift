@@ -93,29 +93,50 @@ struct InspectorView: View {
     private func vpn(_ profile: VPNProfile) -> some View {
         let on = model.isOn(profile)
         let credential = Credentials.load(file: profile.credentialFile)
-        let busy = isBusy([.vpnConnect, .vpnDisconnect, .vpnRestart])
+        let busy = isBusy([.vpnConnect(profile.id), .vpnDisconnect(profile.id), .vpnRestart(profile.id)])
+        let isPrimary = profile.id == VPNProfile.primary
         return Group {
             header(.vpn(profile.id), toggle: Binding(
                 get: { on },
                 set: { $0 ? model.connectVPNProfile(profile.id) : model.disconnectVPNProfile(profile.id) }
             ), busy: busy)
             InspectorSection(tr("详情", "Details")) {
+                InfoRow(tr("协议", "Protocol"), profile.isFortinet ? "Fortinet" : "AnyConnect")
                 InfoRow(tr("主机", "Host"), credential?.host ?? tr("未设置", "Not set"), mono: true)
                 InfoRow(tr("用户", "User"), credential?.user ?? "—")
+                if !profile.serverCert.isEmpty {
+                    InfoRow(tr("证书", "Cert"), profile.serverCert, mono: true)
+                }
                 if on {
-                    InfoRow(tr("路由", "Route"), model.vpn.routePresent ? tr("已出现", "Present") : tr("没有", "Missing"), tint: model.vpn.routePresent ? theme.ok : theme.warn)
-                    InfoRow(tr("网关", "Gateway"), model.vpn.gatewayReachable ? tr("可达", "Reachable") : tr("不可达", "Unreachable"), tint: model.vpn.gatewayReachable ? theme.ok : theme.warn)
+                    if isPrimary {
+                        InfoRow(tr("路由", "Route"), model.vpn.routePresent ? tr("已出现", "Present") : tr("没有", "Missing"), tint: model.vpn.routePresent ? theme.ok : theme.warn)
+                        InfoRow(tr("网关", "Gateway"), model.vpn.gatewayReachable ? tr("可达", "Reachable") : tr("不可达", "Unreachable"), tint: model.vpn.gatewayReachable ? theme.ok : theme.warn)
+                    } else if let pid = model.vpn.activeOpenConnect[profile.id] {
+                        InfoRow("PID", "\(pid)", mono: true)
+                    }
                 }
             }
             viaPicker(profile)
-            watchSection(owner: model.vpn.watch, isVPN: true)
+            if isPrimary {
+                watchSection(owner: model.vpn.watch, isVPN: true)
+            } else {
+                InspectorSection(tr("自动重连", "Auto-reconnect")) {
+                    Toggle(tr("断线后自动重连", "Reconnect when it drops"), isOn: Binding(
+                        get: { Engine.flag(Engine.vpnWatchdogFile(for: profile, config: model.config)) },
+                        set: { model.setVPNProfileWatch(profile.id, on: $0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: 12))
+                }
+            }
             actions {
                 ActionTile(tr("修改账号", "Edit Account"), "person") { pathEdit.wrappedValue = .vpn(profile.id) }
                 ActionTile(tr("重启", "Restart"), "arrow.clockwise") { model.restartVPNProfile(profile.id) }
                 ActionTile(tr("改名", "Rename"), "pencil") { pathEdit.wrappedValue = .renameVPN(profile.id) }
                 ActionTile(tr("添加跳板", "Add Jump Host"), "plus") { pathEdit.wrappedValue = .addJump(profile.id) }
             }
-            if model.config.vpns.count > 1, profile.id != VPNProfile.primary {
+            if model.config.vpns.count > 1, !isPrimary {
                 destructive(tr("删除这个 VPN…", "Delete This VPN…")) { model.removeVPN(profile.id) }
             }
         }
@@ -123,7 +144,7 @@ struct InspectorView: View {
 
     private func systemVPN(_ profile: VPNProfile) -> some View {
         let on = model.isOn(profile)
-        let busy = isBusy([.vpnConnect, .vpnDisconnect, .vpnRestart, .vpnOpenApp, .vpnQuitApp])
+        let busy = isBusy([.vpnConnect(profile.id), .vpnDisconnect(profile.id), .vpnRestart(profile.id), .vpnOpenApp, .vpnQuitApp])
         return Group {
             header(.vpn(profile.id), toggle: Binding(
                 get: { on },
@@ -131,9 +152,6 @@ struct InspectorView: View {
             ), busy: busy)
             InspectorSection(tr("详情", "Details")) {
                 InfoRow(tr("类型", "Type"), tr("系统 VPN", "System VPN"))
-                if profile.isForticlient {
-                    InfoRow(tr("账号", "Account"), FortiClient.hasLogin() ? tr("已保存", "Saved") : tr("还没有密码", "No password yet"))
-                }
                 if profile.isShadowrocket {
                     Note(tr("Shadowrocket 没有命令行开关，打开或关闭会切到它的应用里。", "Shadowrocket has no command-line switch; turning it on or off switches to its app."))
                 }
@@ -143,9 +161,6 @@ struct InspectorView: View {
                 ActionTile(tr("打开应用", "Open App"), "arrow.up.forward.app") { model.openSystemVPNApp(profile.id) }
                 ActionTile(tr("退出应用", "Quit App"), "power") { model.quitSystemVPNApp(profile.id) }
                 ActionTile(tr("改名", "Rename"), "pencil") { pathEdit.wrappedValue = .renameVPN(profile.id) }
-                if profile.isForticlient {
-                    ActionTile(tr("修改账号", "Edit Account"), "person") { model.askFortiAccount(thenConnect: false) }
-                }
             }
         }
     }

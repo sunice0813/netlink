@@ -14,7 +14,7 @@ struct MenuPanel: View {
             divider
             section("VPN")
             ForEach(model.config.vpns) { profile in
-                let busy = model.job == .vpnConnect || model.job == .vpnDisconnect
+                let busy = model.job == .vpnConnect(profile.id) || model.job == .vpnDisconnect(profile.id)
                 MenuToggleRow(
                     title: profile.name,
                     detail: vpnDetail(profile),
@@ -62,9 +62,6 @@ struct MenuPanel: View {
         .padding(6)
         .frame(width: 300)
         .foregroundStyle(theme.text)
-        .onChange(of: model.fortiPrompt) { _, show in
-            if show { showMain() }
-        }
     }
 
     private var header: some View {
@@ -137,7 +134,7 @@ struct MenuPanel: View {
 
     private func vpnDetail(_ profile: VPNProfile) -> String {
         if model.isOn(profile) {
-            return profile.isSystemVPN ? tr("已连接", "Connected") : model.vpn.phase.title
+            return profile.id == VPNProfile.primary ? model.vpn.phase.title : tr("已连接", "Connected")
         }
         return tr("未连接", "Off")
     }

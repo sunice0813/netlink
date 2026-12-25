@@ -7,10 +7,15 @@ struct LogsView: View {
     var model: AppModel
     @Environment(\.netlinkTheme) private var theme
     @State private var logSource = 0
+    @State private var selectedVPNID: UUID?
+
+    private var openConnectVPNs: [VPNProfile] {
+        model.config.vpns.filter(\.isOpenConnect)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Picker(tr("日志", "Logs"), selection: $logSource) {
                     Text("VPN").tag(0)
                     Text(tr("隧道", "Tunnel")).tag(1)
@@ -19,6 +24,19 @@ struct LogsView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
+                if logSource == 0, openConnectVPNs.count > 1 {
+                    Picker(tr("VPN 配置", "VPN profile"), selection: Binding(
+                        get: { selectedVPNID ?? openConnectVPNs.first?.id ?? VPNProfile.primary },
+                        set: { selectedVPNID = $0 }
+                    )) {
+                        ForEach(openConnectVPNs) { profile in
+                            Text(profile.name).tag(profile.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                }
                 Spacer()
                 Text(tr("密码不会出现在日志里", "Passwords never appear in logs"))
                     .font(.system(size: 11))
@@ -51,7 +69,13 @@ struct LogsView: View {
     }
 
     private var logText: String {
-        let raw = [model.vpnLog, model.tunnelLog, model.setupLog][logSource]
+        let raw: String
+        if logSource == 0 {
+            let targetID = selectedVPNID ?? openConnectVPNs.first?.id ?? VPNProfile.primary
+            raw = model.vpnLogs[targetID] ?? model.vpnLog
+        } else {
+            raw = [model.vpnLog, model.tunnelLog, model.setupLog][logSource]
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? tr("还没有日志", "No logs yet") : trimmed
     }
@@ -231,79 +255,6 @@ struct ConfigTransferView: View {
     }
 }
 
-@MainActor
-struct FortiAccountSheet: View {
-    var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.netlinkTheme) private var theme
-    @State private var user = ""
-    @State private var password = ""
-    @State private var note = ""
-    @State private var loaded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(tr("FortiClient 账号", "FortiClient Account"))
-                .font(.system(size: 16, weight: .semibold))
-            VStack(alignment: .leading, spacing: 6) {
-                Text(tr("用户", "User"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.muted)
-                TextField(tr("用户名", "User name"), text: $user)
-                    .textFieldStyle(.roundedBorder)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text(tr("密码", "Password"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.muted)
-                SecureField(FortiClient.hasLogin() ? tr("留空则不改", "Leave empty to keep") : tr("必填", "Required"), text: $password)
-                    .textFieldStyle(.roundedBorder)
-            }
-            Text(tr("密码只写在本机的凭据文件里，不进配置，也不进日志。FortiClient 自己没有记住密码。", "The password is only written to the credential file on this Mac, never to the config or logs. FortiClient itself doesn't remember it."))
-                .font(.system(size: 12))
-                .foregroundStyle(theme.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            if !note.isEmpty {
-                Text(note)
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.bad)
-            }
-            HStack {
-                Button(tr("取消", "Cancel")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(model.fortiConnectAfterSave ? tr("保存并连接", "Save and Connect") : tr("保存", "Save")) { save() }
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(20)
-        .frame(width: 420)
-        .background(theme.bg)
-        .foregroundStyle(theme.text)
-        .onAppear {
-            guard !loaded else { return }
-            loaded = true
-            user = FortiClient.suggestedAccount().user
-        }
-    }
-
-    private func save() {
-        let connectAfter = model.fortiConnectAfterSave
-        do {
-            try FortiClient.save(user: user, password: password.isEmpty ? nil : password)
-        } catch {
-            note = error.localizedDescription
-            return
-        }
-        password = ""
-        model.fortiConnectAfterSave = false
-        model.fortiPrompt = false
-        if connectAfter {
-            model.connectVPNProfile(VPNProfile.forticlient)
-        }
-    }
-}
-
 enum PathEdit: Identifiable {
     case vpn(UUID)
     case jump(UUID)
@@ -342,6 +293,9 @@ struct PathConfigSheet: View {
     @State private var host = ""
     @State private var user = ""
     @State private var password = ""
+    @State private var vpnProtocol = "anyconnect"
+    @State private var serverCert = ""
+    @State private var fetchingCert = false
     @State private var jump = ""
     @State private var identity = ""
     @State private var localPort = 9000
@@ -358,7 +312,33 @@ struct PathConfigSheet: View {
             switch kind {
             case .vpn, .addVPN:
                 field(tr("名称", "Name"), text: $name, prompt: "VPN")
-                field(tr("主机", "Host"), text: $host, prompt: "vpn.example.com")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(tr("协议", "Protocol"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.muted)
+                    Picker(tr("协议", "Protocol"), selection: $vpnProtocol) {
+                        Text("AnyConnect").tag("anyconnect")
+                        Text("Fortinet").tag("fortinet")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+                if isAddingVPN, vpnProtocol == "fortinet" {
+                    let profiles = FortiClient.sslProfiles()
+                    if !profiles.isEmpty {
+                        Menu(tr("从 FortiClient 导入配置…", "Import from FortiClient…")) {
+                            ForEach(profiles, id: \.name) { item in
+                                Button("\(item.name) (\(item.server):\(item.port))") {
+                                    name = item.name
+                                    host = item.hostURL
+                                    if !item.user.isEmpty { user = item.user }
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                field(tr("主机", "Host"), text: $host, prompt: vpnProtocol == "fortinet" ? "https://vpn.example.com:443" : "vpn.example.com")
                 field(tr("用户", "User"), text: $user, prompt: tr("用户名", "User name"))
                 VStack(alignment: .leading, spacing: 6) {
                     Text(tr("密码", "Password"))
@@ -367,7 +347,27 @@ struct PathConfigSheet: View {
                     SecureField(isAddingVPN ? tr("必填", "Required") : tr("留空则不改", "Leave empty to keep"), text: $password)
                         .textFieldStyle(.roundedBorder)
                 }
-                Text(isAddingVPN ? tr("密码只写在本机的凭据文件里，不会进配置。", "The password is only written to the credential file on this Mac, never to the config.") : tr("正在使用的连接不会马上切换。同一时间只连一个 VPN。", "The connection in use won't switch right away. Only one VPN is connected at a time."))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(tr("证书指纹（可选）", "Server cert pin (optional)"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.muted)
+                    HStack(spacing: 6) {
+                        TextField("pin-sha256:...", text: $serverCert)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                        Button {
+                            fetchCert()
+                        } label: {
+                            if fetchingCert {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text(tr("获取", "Fetch"))
+                            }
+                        }
+                        .disabled(fetchingCert || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                Text(tr("密码只写在本机的凭据文件里，不会进配置。多个 OpenConnect VPN 可以同时连接。", "The password is only written to the credential file on this Mac, never to the config. Multiple OpenConnect VPNs can stay connected at the same time."))
                     .font(.system(size: 12))
                     .foregroundStyle(theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -473,6 +473,8 @@ struct PathConfigSheet: View {
         case .vpn(let id):
             let profile = model.config.vpns.first { $0.id == id }
             name = profile?.name ?? "VPN"
+            vpnProtocol = profile?.effectiveProtocol ?? "anyconnect"
+            serverCert = profile?.serverCert ?? ""
             if let file = profile?.credentialFile, let cred = Credentials.load(file: file) {
                 host = cred.host
                 user = cred.user
@@ -517,6 +519,24 @@ struct PathConfigSheet: View {
         return port
     }
 
+    private func fetchCert() {
+        let target = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        fetchingCert = true
+        note = ""
+        DispatchQueue.global(qos: .userInitiated).async {
+            let pin = FortiClient.fetchServerCertPin(host: target)
+            DispatchQueue.main.async {
+                fetchingCert = false
+                if let pin {
+                    serverCert = pin
+                } else {
+                    note = tr("获取证书指纹失败，请检查主机地址和端口", "Couldn't fetch the server cert pin. Check the host and port")
+                }
+            }
+        }
+    }
+
     private func save() {
         do {
             switch kind {
@@ -526,6 +546,8 @@ struct PathConfigSheet: View {
                 var next = model.config
                 if let index = next.vpns.firstIndex(where: { $0.id == id }) {
                     next.vpns[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    next.vpns[index].vpnProtocol = vpnProtocol
+                    next.vpns[index].serverCert = serverCert.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
                 try model.save(config: next)
                 Task { await model.refresh() }
@@ -534,7 +556,9 @@ struct PathConfigSheet: View {
                     name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                     host: host,
                     user: user,
-                    password: password
+                    password: password,
+                    vpnProtocol: vpnProtocol,
+                    serverCert: serverCert.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             case .jump(let id):
                 var next = model.config

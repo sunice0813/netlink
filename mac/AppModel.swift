@@ -9,12 +9,13 @@ final class AppModel {
     var tunnel = TunnelSnapshot()
     var journal: [String] = []
     var vpnLog = ""
+    var vpnLogs: [UUID: String] = [:]
     var tunnelLog = ""
     var setupLog = ""
     var busy = false
     var busyLabel: String?
     var job: Job?
-    /// Shadowrocket / FortiClient 的忙碌状态，不和公司 VPN、隧道互相卡住。
+    /// Shadowrocket 等系统 VPN 的忙碌状态，不和公司 VPN、隧道互相卡住。
     private var systemBusy = false
     private var systemBusyLabel: String?
     var refreshingVisible = false
@@ -24,8 +25,6 @@ final class AppModel {
     var config: AppConfig
     var configWarning: String?
     var loginMessage = ""
-    var fortiPrompt = false
-    var fortiConnectAfterSave = false
 
     private var started = false
     /// 每次启动只自动做一次，失败或取消后改用顶部提示里的按钮。
@@ -129,7 +128,7 @@ final class AppModel {
         Task { await refreshLoop() }
     }
 
-    /// 系统里已经有的 Shadowrocket 和 FortiClient，补到图上。不改它们现在的连接。
+    /// 系统里已经有的 Shadowrocket，以及 FortiClient SSL VPN 配置（迁移为原生 openconnect fortinet），补到图上。
     func adoptSystemVPNs() {
         var next = config
         var changed = false
@@ -143,15 +142,45 @@ final class AppModel {
             ))
             changed = true
         }
-        if Engine.systemVPNInstalled("VPN", bundleHint: "com.fortinet.forticlient.macos.vpn"), !next.vpns.contains(where: \.isForticlient) {
-            next.vpns.append(VPNProfile(
-                id: VPNProfile.forticlient,
-                name: "FortiClient",
-                credentialFile: "",
-                kind: "forticlient",
-                serviceName: "VPN"
-            ))
-            changed = true
+        if let ssl = FortiClient.sslProfiles().first {
+            var certTarget: (UUID, String)?
+            if let index = next.vpns.firstIndex(where: \.isForticlient) {
+                let id = next.vpns[index].id
+                next.vpns[index].kind = "openconnect"
+                next.vpns[index].vpnProtocol = "fortinet"
+                next.vpns[index].serviceName = ""
+                next.vpns[index].credentialFile = FortiClient.credentialPath
+                FortiClient.migrateCredentialIfNeeded(hostURL: ssl.hostURL)
+                if ssl.warnInvalidCert && next.vpns[index].serverCert.isEmpty {
+                    certTarget = (id, ssl.hostURL)
+                }
+                changed = true
+            } else if !next.vpns.contains(where: { $0.id == VPNProfile.forticlient || $0.isFortinet }) {
+                let profile = VPNProfile(
+                    id: VPNProfile.forticlient,
+                    name: ssl.name.isEmpty ? "FortiClient" : ssl.name,
+                    credentialFile: FortiClient.credentialPath,
+                    kind: "openconnect",
+                    serviceName: "",
+                    vpnProtocol: "fortinet",
+                    serverCert: ""
+                )
+                FortiClient.migrateCredentialIfNeeded(hostURL: ssl.hostURL)
+                next.vpns.append(profile)
+                if ssl.warnInvalidCert {
+                    certTarget = (profile.id, ssl.hostURL)
+                }
+                changed = true
+            }
+            if let (id, hostURL) = certTarget {
+                DispatchQueue.global(qos: .utility).async {
+                    guard let pin = FortiClient.fetchServerCertPin(host: hostURL) else { return }
+                    ConfigStore.mutate { disk in
+                        guard let idx = disk.vpns.firstIndex(where: { $0.id == id && $0.serverCert.isEmpty }) else { return }
+                        disk.vpns[idx].serverCert = pin
+                    }
+                }
+            }
         }
         if changed {
             try? save(config: next)
@@ -183,20 +212,25 @@ final class AppModel {
             refreshingVisible = false
         }
         let config = self.config
-        let update: (VPNSnapshot, TunnelSnapshot, String, String, String) = await withCheckedContinuation { continuation in
+        let update: (VPNSnapshot, TunnelSnapshot, String, [UUID: String], String, String) = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let probed = Engine.probe()
                 let vpnText = Redact.text(Shell.tail(path: PathExpander.expand(config.vpnLogFile), lines: 40))
+                var logs: [UUID: String] = [:]
+                for profile in config.vpns where profile.isOpenConnect {
+                    logs[profile.id] = Redact.text(Shell.tail(path: Engine.vpnLogFile(for: profile, config: config), lines: 40))
+                }
                 let tunnelText = Redact.text(Shell.tail(path: PathExpander.expand(config.tunnelLogFile), lines: 40))
                 let setupText = Shell.tail(path: Setup.logPath, lines: 80)
-                continuation.resume(returning: (probed.0, probed.1, vpnText, tunnelText, setupText))
+                continuation.resume(returning: (probed.0, probed.1, vpnText, logs, tunnelText, setupText))
             }
         }
         vpn = update.0
         tunnel = update.1
         vpnLog = update.2
-        tunnelLog = update.3
-        setupLog = update.4
+        vpnLogs = update.3
+        tunnelLog = update.4
+        setupLog = update.5
         let now = Date()
         checkedAt = now
         if let loaded = ConfigStore.loadIfValid() {
@@ -208,14 +242,6 @@ final class AppModel {
         autoSetup()
     }
 
-    func askFortiAccount(thenConnect: Bool) {
-        fortiConnectAfterSave = thenConnect
-        fortiPrompt = true
-        if thenConnect {
-            post(tr("先填写 FortiClient 的密码", "Enter the FortiClient password first"))
-        }
-    }
-
     func connectVPN() { connectVPNProfile(VPNProfile.primary) }
 
     func connectVPNProfile(_ id: UUID) {
@@ -224,24 +250,13 @@ final class AppModel {
         if profile?.isSystemVPN == true {
             let service = profile?.serviceName ?? name
             let kind = profile?.kind ?? ""
-            if kind == "forticlient", !FortiClient.hasLogin() {
-                askFortiAccount(thenConnect: true)
-                return
-            }
-            run(.vpnConnect, tr("正在连接 \(name)", "Connecting \(name)"), systemVPN: true) {
+            run(.vpnConnect(id), tr("正在连接 \(name)", "Connecting \(name)"), systemVPN: true) {
                 Engine.connectSystemVPN(service, label: name, kind: kind)
             }
             return
         }
-        let file = profile?.credentialFile ?? config.credentialFile
-        run(.vpnConnect, tr("正在连接 \(name)", "Connecting \(name)")) {
-            let target = Credentials.load(file: file)?.host ?? ""
-            let running = Engine.runningVPNHost()
-            if !running.isEmpty, !target.isEmpty, !running.contains(target), !target.contains(running) {
-                Engine.disconnectVPN()
-                Thread.sleep(forTimeInterval: 2)
-            }
-            Engine.connectVPN(enableWatch: Prefs.vpnAutoReconnect, takeOverWatch: false, credentialFile: file)
+        run(.vpnConnect(id), tr("正在连接 \(name)", "Connecting \(name)")) {
+            Engine.connectVPNProfile(id, enableWatch: Prefs.vpnAutoReconnect, takeOverWatch: false)
         }
     }
     func disconnectVPN() { disconnectVPNProfile(VPNProfile.primary) }
@@ -249,22 +264,14 @@ final class AppModel {
     func disconnectVPNProfile(_ id: UUID) {
         if let profile = config.vpns.first(where: { $0.id == id }), profile.isSystemVPN {
             let service = profile.serviceName
-            run(.vpnDisconnect, tr("正在断开 \(profile.name)", "Disconnecting \(profile.name)"), systemVPN: true) {
+            run(.vpnDisconnect(id), tr("正在断开 \(profile.name)", "Disconnecting \(profile.name)"), systemVPN: true) {
                 Engine.disconnectSystemVPN(service, label: profile.name, kind: profile.kind)
             }
             return
         }
-        let file = config.vpns.first { $0.id == id }?.credentialFile ?? config.credentialFile
-        let host = Credentials.load(file: file)?.host ?? ""
-        let only = config.vpns.filter { !$0.isSystemVPN }.count <= 1
-        run(.vpnDisconnect, tr("正在断开 VPN", "Disconnecting VPN")) {
-            let running = Engine.runningVPNHost()
-            let matches = running.isEmpty || only || host.isEmpty || running.contains(host) || host.contains(running)
-            if matches {
-                Engine.disconnectVPN()
-            } else {
-                Engine.emit(tr("这个 VPN 没在连接", "This VPN isn't connected"))
-            }
+        let name = config.vpns.first { $0.id == id }?.name ?? "VPN"
+        run(.vpnDisconnect(id), tr("正在断开 \(name)", "Disconnecting \(name)")) {
+            Engine.disconnectVPNProfile(id)
         }
     }
 
@@ -290,18 +297,24 @@ final class AppModel {
         if profile?.isSystemVPN == true {
             let service = profile?.serviceName ?? name
             let kind = profile?.kind ?? ""
-            if kind == "forticlient", !FortiClient.hasLogin() {
-                askFortiAccount(thenConnect: true)
-                return
-            }
-            run(.vpnRestart, tr("正在重启 \(name)", "Restarting \(name)"), systemVPN: true) {
+            run(.vpnRestart(id), tr("正在重启 \(name)", "Restarting \(name)"), systemVPN: true) {
                 Engine.restartSystemVPN(service, label: name, kind: kind)
             }
             return
         }
-        let file = profile?.credentialFile ?? config.credentialFile
-        run(.vpnRestart, tr("正在重启 \(name)", "Restarting \(name)")) {
-            Engine.restartVPN(enableWatch: Prefs.vpnAutoReconnect, credentialFile: file)
+        run(.vpnRestart(id), tr("正在重启 \(name)", "Restarting \(name)")) {
+            Engine.restartVPNProfile(id, enableWatch: Prefs.vpnAutoReconnect)
+        }
+    }
+
+    func setVPNProfileWatch(_ id: UUID, on: Bool) {
+        let name = config.vpns.first { $0.id == id }?.name ?? "VPN"
+        if id == VPNProfile.primary {
+            setVPNWatch(on)
+            return
+        }
+        run(on ? .vpnWatchOn : .vpnWatchOff, on ? tr("正在开启 \(name) 自动重连", "Turning on \(name) auto-reconnect") : tr("正在关闭 \(name) 自动重连", "Turning off \(name) auto-reconnect")) {
+            Engine.setVPNProfileWatch(id, on: on)
         }
     }
     func connectTunnel() { run(.tunnelConnect, tr("正在连接隧道", "Connecting tunnel")) { Engine.connectTunnel(enableWatch: Prefs.tunnelAutoReconnect, takeOverWatch: false, startVPNIfNeeded: true) } }
@@ -408,14 +421,22 @@ final class AppModel {
         try Credentials.update(file: file ?? config.credentialFile, host: host, user: user, newPassword: password)
     }
 
-    func addVPN(name: String, host: String, user: String, password: String) throws {
+    func addVPN(name: String, host: String, user: String, password: String, vpnProtocol: String = "anyconnect", serverCert: String = "") throws {
         let id = UUID()
         let folder = ConfigStore.directory.appendingPathComponent("credentials", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appendingPathComponent(id.uuidString).path
         try Credentials.update(file: file, host: host, user: user, newPassword: password)
         var next = config
-        next.vpns.append(VPNProfile(id: id, name: name, credentialFile: file))
+        next.vpns.append(VPNProfile(
+            id: id,
+            name: name,
+            credentialFile: file,
+            kind: "openconnect",
+            serviceName: "",
+            vpnProtocol: vpnProtocol,
+            serverCert: serverCert
+        ))
         placeNew(TopologyKey.vpn(id), near: TopologyKey.machine, in: &next, column: 1)
         try save(config: next)
     }
@@ -569,18 +590,20 @@ final class AppModel {
             return
         }
         let file = profile.credentialFile
-        let host = Credentials.load(file: file)?.host ?? ""
-        run(.vpnDisconnect, tr("正在移除 \(profile.name)", "Removing \(profile.name)")) {
-            let running = Engine.runningVPNHost()
-            if !running.isEmpty, !host.isEmpty, running.contains(host) || host.contains(running) {
-                Engine.disconnectVPN()
+        let snapshotConfig = config
+        run(.vpnDisconnect(id), tr("正在移除 \(profile.name)", "Removing \(profile.name)")) {
+            if profile.isOpenConnect {
+                Engine.disconnectVPNProfile(id)
+                try? FileManager.default.removeItem(atPath: Engine.vpnPidFile(for: profile, config: snapshotConfig))
+                try? FileManager.default.removeItem(atPath: Engine.vpnLogFile(for: profile, config: snapshotConfig))
+                try? FileManager.default.removeItem(atPath: Engine.vpnWatchdogFile(for: profile, config: snapshotConfig))
             }
             ConfigStore.mutate { config in
                 config.vpns.removeAll { $0.id == id }
                 config.normalize()
             }
             let path = PathExpander.expand(file)
-            if !path.hasSuffix("/.internalvpn") {
+            if !path.isEmpty, !path.hasSuffix("/.internalvpn") {
                 try? FileManager.default.removeItem(atPath: path)
             }
         }
@@ -653,12 +676,9 @@ final class AppModel {
 extension AppModel {
     func isOn(_ profile: VPNProfile) -> Bool {
         if profile.isSystemVPN { return vpn.systemUp.contains(profile.serviceName) }
-        let host = Engine.vpnHostKey(Credentials.load(file: profile.credentialFile)?.host ?? "")
-        let live = Engine.vpnHostKey(vpn.connectedHost)
-        if live.isEmpty {
-            return config.vpns.filter { !$0.isSystemVPN }.count == 1 && vpn.phase == .up
-        }
-        return !host.isEmpty && (live == host || live.contains(host) || host.contains(live))
+        if vpn.activeOpenConnect[profile.id] != nil { return true }
+        if profile.id == VPNProfile.primary { return vpn.processAlive && vpn.phase == .up }
+        return false
     }
 
     func isOn(_ jump: Jump) -> Bool {
@@ -706,8 +726,7 @@ extension AppModel {
 
     func disconnectAll() {
         run(.tunnelDisconnect, tr("正在全部断开", "Disconnecting everything")) {
-            Engine.disconnectTunnel()
-            Engine.disconnectVPN()
+            Engine.disconnectAll()
         }
     }
 
@@ -738,7 +757,7 @@ extension AppModel {
 }
 
 enum Job: Equatable {
-    case vpnConnect, vpnDisconnect, vpnRestart
+    case vpnConnect(UUID), vpnDisconnect(UUID), vpnRestart(UUID)
     case vpnOpenApp, vpnQuitApp
     case tunnelConnect, tunnelDisconnect, tunnelRestart
     case forwardConnect(Int), forwardDisconnect(Int)

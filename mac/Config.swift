@@ -148,22 +148,40 @@ struct VPNProfile: Codable, Equatable, Identifiable {
     var serviceName: String
     /// 流量先经过的另一个 VPN（例如 Shadowrocket）。空则直接从本机出去。只用来画图和显示状态，不影响连接。
     var viaID: UUID?
+    /// openconnect 的协议：anyconnect / fortinet。
+    var vpnProtocol: String
+    /// 可选的服务端证书指纹（如 pin-sha256:...）。
+    var serverCert: String
 
     var isShadowrocket: Bool { kind == "shadowrocket" }
     var isForticlient: Bool { kind == "forticlient" }
     var isSystemVPN: Bool { isShadowrocket || isForticlient }
+    var isOpenConnect: Bool { kind == "openconnect" }
+    var isFortinet: Bool { isOpenConnect && vpnProtocol == "fortinet" }
+    var effectiveProtocol: String { vpnProtocol.isEmpty ? "anyconnect" : vpnProtocol }
 
-    init(id: UUID = UUID(), name: String, credentialFile: String, kind: String = "openconnect", serviceName: String = "", viaID: UUID? = nil) {
+    init(
+        id: UUID = UUID(),
+        name: String,
+        credentialFile: String,
+        kind: String = "openconnect",
+        serviceName: String = "",
+        viaID: UUID? = nil,
+        vpnProtocol: String = "anyconnect",
+        serverCert: String = ""
+    ) {
         self.id = id
         self.name = name
         self.credentialFile = credentialFile
         self.kind = kind
         self.serviceName = serviceName
         self.viaID = viaID
+        self.vpnProtocol = vpnProtocol
+        self.serverCert = serverCert
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, credentialFile, kind, serviceName, viaID
+        case id, name, credentialFile, kind, serviceName, viaID, vpnProtocol, serverCert
     }
 
     init(from decoder: Decoder) throws {
@@ -174,6 +192,8 @@ struct VPNProfile: Codable, Equatable, Identifiable {
         kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "openconnect"
         serviceName = try container.decodeIfPresent(String.self, forKey: .serviceName) ?? ""
         viaID = try container.decodeIfPresent(UUID.self, forKey: .viaID)
+        vpnProtocol = try container.decodeIfPresent(String.self, forKey: .vpnProtocol) ?? "anyconnect"
+        serverCert = try container.decodeIfPresent(String.self, forKey: .serverCert) ?? ""
     }
 }
 
@@ -373,8 +393,21 @@ enum ConfigCheck {
                 if vpn.serviceName.trimmingCharacters(in: .whitespaces).isEmpty {
                     found.append(tr("\(vpn.name) 缺少系统 VPN 服务名", "\(vpn.name) has no system VPN service name"))
                 }
-            } else if vpn.credentialFile.trimmingCharacters(in: .whitespaces).isEmpty {
-                found.append(tr("\(vpn.name) 缺少凭据文件", "\(vpn.name) has no credential file"))
+            } else {
+                if vpn.credentialFile.trimmingCharacters(in: .whitespaces).isEmpty {
+                    found.append(tr("\(vpn.name) 缺少凭据文件", "\(vpn.name) has no credential file"))
+                }
+                if !["anyconnect", "fortinet"].contains(vpn.effectiveProtocol) {
+                    found.append(tr("\(vpn.name) 的协议不支持：\(vpn.effectiveProtocol)", "\(vpn.name) uses an unsupported protocol: \(vpn.effectiveProtocol)"))
+                }
+                let cert = vpn.serverCert.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cert.isEmpty {
+                    let valid = !cert.hasPrefix("-")
+                        && cert.range(of: "^[A-Za-z0-9:+/=_.-]+$", options: .regularExpression) != nil
+                    if !valid {
+                        found.append(tr("\(vpn.name) 的证书指纹格式不对", "The server certificate pin of \(vpn.name) is malformed"))
+                    }
+                }
             }
         }
         for jump in config.jumps where jump.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -437,6 +470,16 @@ extension AppConfig {
         }
         if let primary = vpns.first(where: { $0.id == VPNProfile.primary }) ?? vpns.first {
             credentialFile = primary.credentialFile
+        }
+        for index in vpns.indices {
+            if vpns[index].isOpenConnect {
+                if vpns[index].vpnProtocol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    vpns[index].vpnProtocol = "anyconnect"
+                } else {
+                    vpns[index].vpnProtocol = vpns[index].vpnProtocol.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+                vpns[index].serverCert = vpns[index].serverCert.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
         let ids = Set(vpns.map(\.id))
         for index in vpns.indices {

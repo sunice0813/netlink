@@ -50,8 +50,10 @@ struct VPNSnapshot: Equatable {
     var sudoOK = true
     /// 还不能免密 sudo 执行的命令。
     var sudoMissing: [String] = []
-    /// 当前已连接的系统 VPN 服务名，例如 Shadowrocket、FortiClient 对应的 "VPN"。
+    /// 当前已连接的系统 VPN 服务名，例如 Shadowrocket。
     var systemUp: Set<String> = []
+    /// 正在运行的 openconnect VPN（按 VPNProfile.id → PID）。
+    var activeOpenConnect: [UUID: Int32] = [:]
 }
 
 struct TunnelSnapshot: Equatable {
@@ -100,15 +102,88 @@ enum Engine {
         return min(cap, base * pow(2, Double(exponent)))
     }
 
-    static func openConnectArguments(host: String, user: String, pidFile: String, timeout: Int) -> [String] {
-        [
-            "--protocol=anyconnect", host,
+    static func vpnPidFile(for profile: VPNProfile, config: AppConfig) -> String {
+        if profile.id == VPNProfile.primary {
+            return PathExpander.expand(config.vpnPidFile)
+        }
+        return vpnRuntimeDir().appendingPathComponent("\(profile.id.uuidString).pid").path
+    }
+
+    static func vpnLogFile(for profile: VPNProfile, config: AppConfig) -> String {
+        if profile.id == VPNProfile.primary {
+            return PathExpander.expand(config.vpnLogFile)
+        }
+        return vpnRuntimeDir().appendingPathComponent("\(profile.id.uuidString).log").path
+    }
+
+    static func vpnWatchdogFile(for profile: VPNProfile, config: AppConfig) -> String {
+        if profile.id == VPNProfile.primary {
+            return PathExpander.expand(config.vpnWatchdogFile)
+        }
+        return vpnRuntimeDir().appendingPathComponent("\(profile.id.uuidString).watchdog").path
+    }
+
+    private static func vpnRuntimeDir() -> URL {
+        let dir = ConfigStore.directory.appendingPathComponent("vpns", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func posixQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func defaultVPNCScript(openconnectPath: String) -> String? {
+        var candidates: [String] = []
+        let binDir = (openconnectPath as NSString).deletingLastPathComponent
+        let prefix = (binDir as NSString).deletingLastPathComponent
+        if !prefix.isEmpty && prefix != "/" {
+            candidates.append((prefix as NSString).appendingPathComponent("etc/vpnc/vpnc-script"))
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/etc/vpnc/vpnc-script",
+            "/usr/local/etc/vpnc/vpnc-script",
+            "/etc/vpnc/vpnc-script",
+        ])
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    static func vpncWrapperScript(config: AppConfig, logPath: String) -> String? {
+        guard let wrapper = Bundle.main.url(forResource: "vpnc-script-netlink", withExtension: "sh")?.path,
+              FileManager.default.isExecutableFile(atPath: wrapper),
+              let real = defaultVPNCScript(openconnectPath: config.openconnectPath) else {
+            return nil
+        }
+        return "\(posixQuote(wrapper)) \(posixQuote(real)) \(posixQuote(logPath))"
+    }
+
+    static func openConnectArguments(
+        host: String,
+        user: String,
+        pidFile: String,
+        timeout: Int,
+        vpnProtocol: String = "anyconnect",
+        serverCert: String = "",
+        script: String? = nil
+    ) -> [String] {
+        var args = [
+            "--protocol=\(vpnProtocol)",
+            "--non-inter",
+            host,
             "--background",
             "--pid-file=\(pidFile)",
             "--user=\(user)",
             "--passwd-on-stdin",
             "--reconnect-timeout=\(timeout)",
         ]
+        let trimmedCert = serverCert.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCert.isEmpty {
+            args.append("--servercert=\(trimmedCert)")
+        }
+        if let script, !script.isEmpty {
+            args.append("--script=\(script)")
+        }
+        return args
     }
 
     static func autosshArguments(config: AppConfig, forwards: [Forward]? = nil) -> [String] {
@@ -154,44 +229,104 @@ enum Engine {
     }
 
     static func connectVPN(enableWatch: Bool, takeOverWatch: Bool, credentialFile: String? = nil) {
+        if let file = credentialFile {
+            let config = ConfigStore.load()
+            if let profile = config.vpns.first(where: { $0.isOpenConnect && $0.credentialFile == file }) {
+                connectVPNProfile(profile.id, enableWatch: enableWatch, takeOverWatch: takeOverWatch)
+                return
+            }
+        }
+        connectVPNProfile(VPNProfile.primary, enableWatch: enableWatch, takeOverWatch: takeOverWatch)
+    }
+
+    static func disconnectVPN() {
+        disconnectVPNProfile(VPNProfile.primary)
+    }
+
+    static func connectVPNProfile(_ id: UUID, enableWatch: Bool, takeOverWatch: Bool) {
         FileLock.with {
             guard configUsable() else { return }
             let config = ConfigStore.load()
-            var procs = Shell.processes()
-            if processAlive(config: config, procs: procs) {
-                let pid = readPID(config.vpnPidFile) ?? 0
-                emit(tr("VPN 已在运行（PID \(pid)）", "VPN is already running (PID \(pid))"))
-                arrangeVPNWatch(config: config, procs: procs, enable: enableWatch, takeOver: takeOverWatch)
+            guard let profile = config.vpns.first(where: { $0.id == id && $0.isOpenConnect }) else {
+                emit(tr("找不到这个 VPN 配置", "Couldn't find this VPN profile"))
                 return
             }
-            stopShellWatchdog("_vpn_watchdog")
-            switch startOpenConnect(config, credentialFile: credentialFile) {
+            var procs = Shell.processes()
+            if let pid = openConnectPID(for: profile, config: config, procs: procs) {
+                emit(tr("\(profile.name) 已在运行（PID \(pid)）", "\(profile.name) is already running (PID \(pid))"))
+                arrangeWatch(for: profile, config: config, procs: procs, enable: enableWatch, takeOver: takeOverWatch)
+                return
+            }
+            if profile.isFortinet, systemVPNStatus("VPN") == "Connected" {
+                emit(tr("正在断开旧的 FortiClient 系统连接", "Disconnecting the legacy FortiClient system VPN"))
+                if !FortiClient.disconnectLegacyIfRunning() {
+                    emit(tr("请先在 FortiClient 中断开旧连接后再试", "Disconnect the legacy FortiClient tunnel first and try again"))
+                    return
+                }
+            }
+            if profile.id == VPNProfile.primary {
+                stopShellWatchdog("_vpn_watchdog")
+            }
+            switch startOpenConnect(config, profile: profile) {
             case .connected(let pid, let seconds):
-                emit(tr("VPN 已连接（PID \(pid)，\(seconds) 秒）", "VPN connected (PID \(pid), \(seconds)s)"))
+                emit(tr("\(profile.name) 已连接（PID \(pid)，\(seconds) 秒）", "\(profile.name) connected (PID \(pid), \(seconds)s)"))
                 procs = Shell.processes()
-                arrangeVPNWatch(config: config, procs: procs, enable: enableWatch, takeOver: true)
+                arrangeWatch(for: profile, config: config, procs: procs, enable: enableWatch, takeOver: true)
             case .degraded:
-                emit(tr("VPN 进程在运行，但路由还没出现", "VPN process is running, but the route hasn't appeared yet"))
-                emit(logTail(config.vpnLogFile))
+                emit(tr("\(profile.name) 进程在运行，但路由还没出现", "\(profile.name) process is running, but the route hasn't appeared yet"))
+                emit(logTail(vpnLogFile(for: profile, config: config)))
             case .failed:
-                emit(tr("VPN 启动失败", "VPN failed to start"))
-                emit(logTail(config.vpnLogFile))
+                let tail = logTail(vpnLogFile(for: profile, config: config))
+                if let hint = FortiClient.extractServerCertHint(from: tail) {
+                    emit(tr("\(profile.name) 证书未受信任，请在编辑中填入或获取证书指纹（\(hint)）", "\(profile.name) certificate isn't trusted. Fetch or enter the server cert pin in Edit (\(hint))"))
+                } else {
+                    emit(tr("\(profile.name) 启动失败", "\(profile.name) failed to start"))
+                }
+                emit(tail)
             }
         }
     }
 
-    static func disconnectVPN() {
+    static func disconnectVPNProfile(_ id: UUID) {
         FileLock.with {
             let config = ConfigStore.load()
-            writeFlag(config.vpnWatchdogFile, false)
-            stopShellWatchdog("_vpn_watchdog")
-            stopOpenConnect(config)
+            guard let profile = config.vpns.first(where: { $0.id == id && $0.isOpenConnect }) else { return }
+            writeFlag(vpnWatchdogFile(for: profile, config: config), false)
+            if profile.id == VPNProfile.primary {
+                stopShellWatchdog("_vpn_watchdog")
+            }
+            stopOpenConnect(profile: profile, config: config)
             syncWanted(config: config)
-            sleep(1)
-            if openConnectProcesses().isEmpty {
-                emit(tr("VPN 已断开", "VPN disconnected"))
+            sleep(0.5)
+            if openConnectPID(for: profile, config: config, procs: Shell.processes()) == nil {
+                emit(tr("\(profile.name) 已断开", "\(profile.name) disconnected"))
             } else {
-                emit(tr("还有 openconnect 进程没退出", "Some openconnect processes haven't exited"))
+                emit(tr("\(profile.name) 的 openconnect 进程还没退出", "The openconnect process for \(profile.name) hasn't exited"))
+            }
+        }
+    }
+
+    static func restartVPNProfile(_ id: UUID, enableWatch: Bool) {
+        disconnectVPNProfile(id)
+        sleep(2)
+        connectVPNProfile(id, enableWatch: enableWatch, takeOverWatch: true)
+    }
+
+    static func setVPNProfileWatch(_ id: UUID, on: Bool) {
+        FileLock.with {
+            let config = ConfigStore.load()
+            guard let profile = config.vpns.first(where: { $0.id == id && $0.isOpenConnect }) else { return }
+            if profile.id == VPNProfile.primary {
+                setVPNWatch(on: on)
+                return
+            }
+            writeFlag(vpnWatchdogFile(for: profile, config: config), on)
+            if on {
+                startServiceIfNeeded()
+                emit(tr("已开启 \(profile.name) 自动重连", "\(profile.name) auto-reconnect on"))
+            } else {
+                syncWanted(config: config)
+                emit(tr("已关闭 \(profile.name) 自动重连，当前连接保持不变", "\(profile.name) auto-reconnect off. The current connection stays as is"))
             }
         }
     }
@@ -237,10 +372,6 @@ enum Engine {
             emit(tr("\(title) 已在运行", "\(title) is already running"))
             return
         }
-        if kind == "forticlient" {
-            connectFortiClient(service: name, title: title)
-            return
-        }
         if kind == "shadowrocket" {
             handOffShadowrocket(title, wantOn: true)
             return
@@ -256,10 +387,6 @@ enum Engine {
 
     static func disconnectSystemVPN(_ name: String, label: String = "", kind: String = "") {
         let title = label.isEmpty ? name : label
-        if kind == "forticlient" {
-            disconnectFortiClient(service: name, title: title)
-            return
-        }
         if kind == "shadowrocket" {
             handOffShadowrocket(title, wantOn: false)
             return
@@ -347,11 +474,7 @@ enum Engine {
     /// 先断开这个系统 VPN，再结束它的界面进程。系统目录里的守护进程保留。
     static func quitSystemVPNApp(service: String, kind: String, label: String) {
         if systemVPNStatus(service) == "Connected", kind != "shadowrocket" {
-            if kind == "forticlient" {
-                disconnectFortiClient(service: service, title: label)
-            } else {
-                disconnectSystemVPN(service, label: label, kind: kind)
-            }
+            disconnectSystemVPN(service, label: label, kind: kind)
         }
         endSystemVPNApp(kind: kind, label: label)
     }
@@ -412,56 +535,6 @@ enum Engine {
             Thread.sleep(forTimeInterval: 0.3)
         }
         return systemVPNAppProcesses(kind: kind).isEmpty
-    }
-
-    private static func connectFortiClient(service: String, title: String) {
-        guard let login = FortiClient.savedLogin() else {
-            emit(tr("\(title) 还没有密码", "\(title) has no password yet"))
-            return
-        }
-        emit(tr("正在连接 \(title)", "Connecting \(title)"))
-        switch FortiClient.send(action: "connect", user: login.user, password: login.password) {
-        case .accepted:
-            break
-        case .noNode:
-            emit(tr("这台 Mac 上没有可用的 node，\(title) 连不上", "No usable node on this Mac, so \(title) can't connect"))
-            return
-        case .noAddon:
-            emit(tr("找不到 \(title) 的连接组件", "Can't find the connection component for \(title)"))
-            return
-        case .rejected, .failed:
-            emit(tr("\(title) 没有接受连接", "\(title) didn't accept the connect request"))
-            return
-        }
-        if waitSystemVPN(service, until: "Connected", seconds: 25) {
-            emit(tr("\(title) 已连接", "\(title) connected"))
-        } else if FortiClient.recentLoginRejected() {
-            emit(tr("\(title) 登录被拒绝，请核对密码", "\(title) rejected the login. Check the password"))
-        } else {
-            emit(tr("\(title) 还没连上", "\(title) isn't connected yet"))
-        }
-    }
-
-    private static func disconnectFortiClient(service: String, title: String) {
-        emit(tr("正在断开 \(title)", "Disconnecting \(title)"))
-        switch FortiClient.send(action: "disconnect", user: "", password: "") {
-        case .accepted:
-            break
-        case .noNode:
-            emit(tr("这台 Mac 上没有可用的 node，\(title) 断不开", "No usable node on this Mac, so \(title) can't disconnect"))
-            return
-        case .noAddon:
-            emit(tr("找不到 \(title) 的连接组件", "Can't find the connection component for \(title)"))
-            return
-        case .rejected, .failed:
-            emit(tr("\(title) 没有接受断开", "\(title) didn't accept the disconnect request"))
-            return
-        }
-        if waitSystemVPN(service, until: "Disconnected", seconds: 12) {
-            emit(tr("\(title) 已断开", "\(title) disconnected"))
-        } else {
-            emit(tr("\(title) 还在连接", "\(title) is still connected"))
-        }
     }
 
     private static func waitSystemVPN(_ name: String, until wanted: String, seconds: TimeInterval) -> Bool {
@@ -630,7 +703,10 @@ enum Engine {
 
     static func disconnectAll() {
         disconnectTunnel()
-        disconnectVPN()
+        let config = ConfigStore.load()
+        for profile in config.vpns where profile.isOpenConnect {
+            disconnectVPNProfile(profile.id)
+        }
         stopAppService()
     }
 
@@ -707,14 +783,23 @@ enum Engine {
     static func restartVPNPreservingFlag(config: AppConfig) {
         guard flag(config.vpnWatchdogFile) else { return }
         guard !shellWatchdogAlive("_vpn_watchdog") else { return }
+        let primary = primaryProfile(in: config)
         emitLog(config.vpnLogFile, tr("强制重启 VPN", "Force-restarting VPN"))
-        FileLock.with { stopOpenConnect(config) }
+        FileLock.with { stopOpenConnect(profile: primary, config: config) }
         sleep(3)
         guard flag(config.vpnWatchdogFile) else { return }
-        // 重连最近一次连上的那个账号，而不是永远回到主 VPN。
-        let last = (try? String(contentsOfFile: ConfigStore.activeCredentialPath, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = startOpenConnect(config, credentialFile: (last?.isEmpty == false) ? last : nil)
+        _ = startOpenConnect(config, profile: primary)
+    }
+
+    static func restartVPNProfilePreservingFlag(profile: VPNProfile, config: AppConfig) {
+        let watchdog = vpnWatchdogFile(for: profile, config: config)
+        let log = vpnLogFile(for: profile, config: config)
+        guard flag(watchdog) else { return }
+        emitLog(log, tr("强制重启 \(profile.name)", "Force-restarting \(profile.name)"))
+        FileLock.with { stopOpenConnect(profile: profile, config: config) }
+        sleep(3)
+        guard flag(watchdog) else { return }
+        _ = startOpenConnect(config, profile: profile)
     }
 
     static func restartTunnelPreservingFlag(config: AppConfig) {
@@ -795,13 +880,21 @@ enum Engine {
             snap.host = credential.host
             snap.user = credential.user
         }
-        snap.connectedHost = openConnectProcesses(in: procs).first.flatMap { hostInOpenConnect($0.command) } ?? ""
-        snap.pid = readPID(config.vpnPidFile)
-        if let pid = snap.pid {
-            snap.processAlive = procs.contains { $0.pid == pid }
+        snap.activeOpenConnect = [:]
+        for profile in config.vpns where profile.isOpenConnect {
+            if let pid = openConnectPID(for: profile, config: config, procs: procs) {
+                snap.activeOpenConnect[profile.id] = pid
+            }
         }
-        if !snap.processAlive {
-            snap.processAlive = !openConnectProcesses(in: procs).isEmpty
+        let primary = primaryProfile(in: config)
+        snap.pid = snap.activeOpenConnect[primary.id] ?? readPID(vpnPidFile(for: primary, config: config))
+        snap.processAlive = snap.activeOpenConnect[primary.id] != nil
+        if let pid = snap.activeOpenConnect[primary.id],
+           let proc = procs.first(where: { $0.pid == pid }),
+           let host = hostInOpenConnect(proc.command) {
+            snap.connectedHost = host
+        } else {
+            snap.connectedHost = ""
         }
         snap.systemUp = Set(config.vpns.filter(\.isSystemVPN).compactMap { profile -> String? in
             guard systemVPNStatus(profile.serviceName) == "Connected" else { return nil }
@@ -867,65 +960,91 @@ enum Engine {
         case failed
     }
 
-    private static func startOpenConnect(_ config: AppConfig, credentialFile: String? = nil) -> VPNStart {
+    private static func primaryProfile(in config: AppConfig) -> VPNProfile {
+        config.vpns.first { $0.id == VPNProfile.primary }
+            ?? config.vpns.first { $0.isOpenConnect }
+            ?? VPNProfile(id: VPNProfile.primary, name: "VPN", credentialFile: config.credentialFile)
+    }
+
+    private static func startOpenConnect(_ config: AppConfig, profile: VPNProfile) -> VPNStart {
         guard FileManager.default.isExecutableFile(atPath: config.openconnectPath) else {
             emit(tr("找不到 \(config.openconnectPath)", "\(config.openconnectPath) not found"))
             return .failed
         }
-        let file = credentialFile ?? config.credentialFile
-        guard let credential = Credentials.load(file: file) else {
-            emit(tr("\(file) 缺少 host、user 或 password", "\(file) is missing host, user or password"))
+        guard let credential = Credentials.load(file: profile.credentialFile) else {
+            emit(tr("\(profile.credentialFile) 缺少 host、user 或 password", "\(profile.credentialFile) is missing host, user or password"))
             return .failed
         }
-        let pidPath = PathExpander.expand(config.vpnPidFile)
-        let logPath = PathExpander.expand(config.vpnLogFile)
+        let pidPath = vpnPidFile(for: profile, config: config)
+        let logPath = vpnLogFile(for: profile, config: config)
         try? FileManager.default.removeItem(atPath: pidPath)
-        try? PathExpander.expand(file).write(toFile: ConfigStore.activeCredentialPath, atomically: true, encoding: .utf8)
+        if profile.id == VPNProfile.primary {
+            try? PathExpander.expand(profile.credentialFile).write(toFile: ConfigStore.activeCredentialPath, atomically: true, encoding: .utf8)
+        }
         // --passwd-on-stdin 读的是标准输入的第一行，用户名已经由 --user 给了。
         let payload = Data("\(credential.password)\n".utf8)
-        emitLog(config.vpnLogFile, tr("开始连接 VPN", "Connecting VPN"))
+        emitLog(logPath, tr("开始连接 \(profile.name)", "Connecting \(profile.name)"))
         let result = Shell.run(
             config.openconnectPath,
-            openConnectArguments(host: credential.host, user: credential.user, pidFile: pidPath, timeout: config.reconnectTimeout),
+            openConnectArguments(
+                host: credential.host,
+                user: credential.user,
+                pidFile: pidPath,
+                timeout: config.reconnectTimeout,
+                vpnProtocol: profile.effectiveProtocol,
+                serverCert: profile.serverCert,
+                script: vpncWrapperScript(config: config, logPath: logPath)
+            ),
             stdin: payload,
             sudo: true,
             timeout: 25,
-            appendLog: logPath
+            appendLog: logPath,
+            environment: ["LC_MESSAGES": "C"]
         )
-        if result.code != 0 && !processAlive(config: config, procs: Shell.processes()) {
+        let isPrimary = profile.id == VPNProfile.primary
+        if result.code != 0 && openConnectPID(for: profile, config: config, procs: Shell.processes()) == nil {
             let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             if !detail.isEmpty { emit(Redact.line(detail)) }
             return .failed
         }
-        let deadline = Date().addingTimeInterval(20)
+        let waitSeconds = isPrimary ? 20.0 : 6.0
+        let deadline = Date().addingTimeInterval(waitSeconds)
         var seconds = 0
         while Date() < deadline {
             sleep(1)
             seconds += 1
             let procs = Shell.processes()
-            if processAlive(config: config, procs: procs) && routePresent(config.routeMarker) {
-                let pid = readPID(config.vpnPidFile) ?? 0
-                return .connected(pid: pid, seconds: seconds)
+            if let pid = openConnectPID(for: profile, config: config, procs: procs) {
+                if !isPrimary || routePresent(config.routeMarker) {
+                    return .connected(pid: pid, seconds: seconds)
+                }
             }
         }
-        if processAlive(config: config, procs: Shell.processes()) {
-            return .degraded
+        if openConnectPID(for: profile, config: config, procs: Shell.processes()) != nil {
+            return isPrimary ? .degraded : .connected(pid: readPID(pidPath) ?? 0, seconds: seconds)
         }
         return .failed
     }
 
-    private static func stopOpenConnect(_ config: AppConfig) {
-        if let pid = readPID(config.vpnPidFile) {
+    private static func stopOpenConnect(profile: VPNProfile, config: AppConfig) {
+        let pidPath = vpnPidFile(for: profile, config: config)
+        let matches = matchingOpenConnectProcesses(for: profile, config: config, procs: Shell.processes())
+        var pids = Set(matches.map(\.pid))
+        if let pid = readPID(pidPath) {
+            pids.insert(pid)
+        }
+        for pid in pids where pid != getpid() {
             signal(pid, sudo: true)
         }
-        for proc in openConnectProcesses() where proc.pid != getpid() {
-            signal(proc.pid, sudo: true)
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline {
+            let alive = matchingOpenConnectProcesses(for: profile, config: config, procs: Shell.processes())
+            if alive.isEmpty { break }
+            sleep(0.3)
         }
-        sleep(1)
-        for proc in openConnectProcesses() {
+        for proc in matchingOpenConnectProcesses(for: profile, config: config, procs: Shell.processes()) where proc.pid != getpid() {
             signal(proc.pid, sudo: true, force: true)
         }
-        let pidPath = PathExpander.expand(config.vpnPidFile)
         try? FileManager.default.removeItem(atPath: pidPath)
         if FileManager.default.fileExists(atPath: pidPath), SudoPath.allowed(pidPath) {
             _ = Shell.run("/bin/rm", ["-f", pidPath], sudo: true, timeout: 8)
@@ -933,21 +1052,51 @@ enum Engine {
     }
 
     private static func processAlive(config: AppConfig, procs: [Proc]) -> Bool {
-        if let pid = readPID(config.vpnPidFile), procs.contains(where: { $0.pid == pid }) {
-            return true
+        openConnectPID(for: primaryProfile(in: config), config: config, procs: procs) != nil
+    }
+
+    static func openConnectPID(for profile: VPNProfile, config: AppConfig, procs: [Proc]) -> Int32? {
+        guard profile.isOpenConnect else { return nil }
+        let pidPath = vpnPidFile(for: profile, config: config)
+        if let pid = readPID(pidPath), procs.contains(where: { $0.pid == pid && isOpenConnect($0.command) }) {
+            return pid
         }
-        return !openConnectProcesses(in: procs).isEmpty
+        return matchingOpenConnectProcesses(for: profile, config: config, procs: procs).first?.pid
+    }
+
+    private static func matchingOpenConnectProcesses(for profile: VPNProfile, config: AppConfig, procs: [Proc]) -> [Proc] {
+        let pidPath = vpnPidFile(for: profile, config: config)
+        let candidates = openConnectProcesses(in: procs)
+        let byPidFile = candidates.filter { $0.command.contains("--pid-file=\(pidPath)") }
+        if !byPidFile.isEmpty { return byPidFile }
+        let hostKey = Credentials.load(file: profile.credentialFile).map { vpnHostKey($0.host) } ?? ""
+        if !hostKey.isEmpty {
+            return candidates.filter { proc in
+                guard let live = hostInOpenConnect(proc.command) else { return false }
+                return live == hostKey
+            }
+        }
+        return []
     }
 
     static func runningVPNHost() -> String {
-        openConnectProcesses().first.flatMap { hostInOpenConnect($0.command) } ?? ""
+        let config = ConfigStore.load()
+        let procs = Shell.processes()
+        let primary = primaryProfile(in: config)
+        guard let pid = openConnectPID(for: primary, config: config, procs: procs),
+              let proc = procs.first(where: { $0.pid == pid }) else {
+            return ""
+        }
+        return hostInOpenConnect(proc.command) ?? ""
     }
 
-    private static func hostInOpenConnect(_ command: String) -> String? {
-        for token in command.split(separator: " ") {
+    static func hostInOpenConnect(_ command: String) -> String? {
+        let tokens = command.split(separator: " ", omittingEmptySubsequences: true)
+        guard tokens.count > 1 else { return nil }
+        for token in tokens.dropFirst() {
             let text = String(token)
-            guard text.hasPrefix("http://") || text.hasPrefix("https://"), let url = URL(string: text), let host = url.host else { continue }
-            return host
+            if text.hasPrefix("-") { continue }
+            return vpnHostKey(text)
         }
         return nil
     }
@@ -959,16 +1108,19 @@ enum Engine {
     }
 
     static func isOpenConnect(_ command: String) -> Bool {
-        executableName(command) == "openconnect" && command.contains("--protocol=anyconnect")
+        executableName(command) == "openconnect" && command.contains("--protocol=")
     }
 
-    /// 凭据里可能是完整 URL，进程里只有主机名，比较时两边都收成 host。
+    /// 凭据里可能是完整 URL，进程里可能有或没有端口，比较时去掉协议和路径，保留 :port 并转小写。
     static func vpnHostKey(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = URL(string: trimmed), let host = url.host, trimmed.contains("://") {
-            return host.lowercased()
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let schemeRange = text.range(of: "://") {
+            text = String(text[schemeRange.upperBound...])
         }
-        return trimmed.lowercased()
+        if let slash = text.firstIndex(of: "/") {
+            text = String(text[..<slash])
+        }
+        return text.lowercased()
     }
 
     private static func openConnectProcesses(in procs: [Proc]? = nil) -> [Proc] {
@@ -1093,20 +1245,21 @@ enum Engine {
             emit(tr("已取消连接隧道", "Tunnel connection cancelled"))
             return false
         }
-        if !processAlive(config: config, procs: Shell.processes()) {
-            stopShellWatchdog("_vpn_watchdog")
-            // 跳板挂在哪个 VPN 下就用哪个账号；挂的是系统 VPN（没法在这里启动）就退回主 VPN。
-            let owner = config.vpn(for: target)
-            let credential = owner.isSystemVPN ? nil : owner.credentialFile
-            switch startOpenConnect(config, credentialFile: credential) {
+        let owner = config.vpn(for: target)
+        let targetVPN = owner.isOpenConnect ? owner : primaryProfile(in: config)
+        if openConnectPID(for: targetVPN, config: config, procs: Shell.processes()) == nil {
+            if targetVPN.id == VPNProfile.primary {
+                stopShellWatchdog("_vpn_watchdog")
+            }
+            switch startOpenConnect(config, profile: targetVPN) {
             case .connected(let pid, let seconds):
-                emit(tr("VPN 已连接（PID \(pid)，\(seconds) 秒）", "VPN connected (PID \(pid), \(seconds)s)"))
-                arrangeVPNWatch(config: config, procs: Shell.processes(), enable: Prefs.vpnAutoReconnect, takeOver: true)
+                emit(tr("\(targetVPN.name) 已连接（PID \(pid)，\(seconds) 秒）", "\(targetVPN.name) connected (PID \(pid), \(seconds)s)"))
+                arrangeWatch(for: targetVPN, config: config, procs: Shell.processes(), enable: Prefs.vpnAutoReconnect, takeOver: true)
             case .degraded:
-                emit(tr("VPN 进程在，但路由未确认，继续等跳板机", "VPN process is up but the route isn't confirmed; still waiting for the jump host"))
+                emit(tr("\(targetVPN.name) 进程在，但路由未确认，继续等跳板机", "\(targetVPN.name) process is up but the route isn't confirmed; still waiting for the jump host"))
             case .failed:
-                emit(tr("VPN 没连上，隧道中止", "VPN didn't connect, tunnel aborted"))
-                emit(logTail(config.vpnLogFile))
+                emit(tr("\(targetVPN.name) 没连上，隧道中止", "\(targetVPN.name) didn't connect, tunnel aborted"))
+                emit(logTail(vpnLogFile(for: targetVPN, config: config)))
                 return false
             }
         }
@@ -1273,6 +1426,17 @@ enum Engine {
 
     // MARK: - Watchdogs
 
+    private static func arrangeWatch(for profile: VPNProfile, config: AppConfig, procs: [Proc], enable: Bool, takeOver: Bool) {
+        guard enable else { return }
+        if profile.id == VPNProfile.primary {
+            arrangeVPNWatch(config: config, procs: procs, enable: enable, takeOver: takeOver)
+            return
+        }
+        writeFlag(vpnWatchdogFile(for: profile, config: config), true)
+        startServiceIfNeeded()
+        emit(tr("\(profile.name) 自动重连由本应用负责", "\(profile.name) auto-reconnect is handled by this app"))
+    }
+
     private static func arrangeVPNWatch(config: AppConfig, procs: [Proc], enable: Bool, takeOver: Bool) {
         guard enable else { return }
         let shell = procs.contains { isShellWatchdog($0.command, marker: "_vpn_watchdog") } || shellWatchdogAlive("_vpn_watchdog")
@@ -1301,9 +1465,13 @@ enum Engine {
 
     private static func healIfNeeded(vpn: VPNSnapshot, tunnel: TunnelSnapshot) {
         guard ConfigStore.wanted else { return }
+        let config = ConfigStore.load()
         let vpnNeeds = vpn.watchFlag && vpn.watch != .shell && vpn.watch != .both
+        let extraVPNNeeds = config.vpns.contains { profile in
+            profile.isOpenConnect && profile.id != VPNProfile.primary && flag(vpnWatchdogFile(for: profile, config: config))
+        }
         let tunnelNeeds = tunnel.watchFlag && tunnel.watch != .shell && tunnel.watch != .both
-        guard vpnNeeds || tunnelNeeds else { return }
+        guard vpnNeeds || extraVPNNeeds || tunnelNeeds else { return }
         guard !serviceAlive() else { return }
         ensureService()
     }
@@ -1350,7 +1518,10 @@ enum Engine {
     }
 
     private static func syncWanted(config: AppConfig) {
-        if !flag(config.vpnWatchdogFile) && !flag(config.tunnelWatchdogFile) {
+        let anyVPN = config.vpns.contains { profile in
+            profile.isOpenConnect && flag(vpnWatchdogFile(for: profile, config: config))
+        }
+        if !anyVPN && !flag(config.tunnelWatchdogFile) {
             ConfigStore.setWanted(false)
         }
     }

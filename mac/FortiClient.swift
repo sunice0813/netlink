@@ -1,81 +1,28 @@
-import Darwin
+import CommonCrypto
 import Foundation
 
-/// FortiClient 的系统开关不会把账号交给它的隧道。真正的连接在菜单栏 FortiTray
-/// 的本地套接字上，由官方的 guimessenger 组件发送。密码只从本机凭据文件读，不进参数、日志或配置。
-enum FortiClient {
-    static let addonPath = "/Applications/FortiClient.app/Contents/Resources/app.asar.unpacked/assets/js/guimessenger_jyp.node"
-    static let trayApp = "/Applications/FortiClient.app/Contents/Resources/runtime.helper/FortiClientAgent.app/Contents/Resources/FortiTray/FortiTray.app"
-    static let profilePlist = "/Library/Application Support/Fortinet/FortiClient/conf/vpn.plist"
+struct FortiClientProfile: Equatable {
+    var name: String
+    var server: String
+    var port: Int
+    var user: String
+    var warnInvalidCert: Bool
 
-    enum Result {
-        case accepted
-        case rejected
-        case failed
-        case noNode
-        case noAddon
+    var hostURL: String {
+        if port > 0 && port != 443 {
+            return "https://\(server):\(port)"
+        }
+        return "https://\(server)"
     }
+}
+
+/// 读取 FortiClient 的 SSL VPN 配置并协助迁移到 openconnect（--protocol=fortinet）。
+/// 不再启动 FortiClient.app，也不再调用 Node / guimessenger_jyp.node。
+enum FortiClient {
+    static let profilePlist = "/Library/Application Support/Fortinet/FortiClient/conf/vpn.plist"
 
     static var credentialPath: String {
         ConfigStore.directory.appendingPathComponent("credentials/forticlient").path
-    }
-
-    static let script = """
-    const fs = require("fs");
-    const addon = process.env.FCT_ADDON;
-    if (!addon) { process.stdout.write("NOADDON"); process.exit(0); }
-    const m = require(addon);
-    const input = JSON.parse(fs.readFileSync(0, "utf8"));
-    function asList(value) {
-      if (Array.isArray(value)) return value;
-      if (typeof value === "string") return JSON.parse(value);
-      return [];
-    }
-    (async () => {
-      try { await m.SetGuiHandle(process.pid); } catch (_) {}
-      const listed = asList(await m.GetVPNConnectionList());
-      const profile = listed.find((item) => item && item.type === "ssl") || listed[0];
-      const name = (profile && profile.connection_name) || input.name || "";
-      const type = (profile && profile.type) || "ssl";
-      if (input.action === "disconnect") {
-        const result = await m.DisconnectTunnel(JSON.stringify({
-          name: name,
-          connection_name: name,
-          connection_type: type
-        }));
-        process.stdout.write(String(result));
-        return;
-      }
-      if (!name || !input.username || !input.password) {
-        process.stdout.write("NEEDLOGIN");
-        return;
-      }
-      const result = await m.ConnectTunnel(JSON.stringify({
-        name: name,
-        connection_name: name,
-        connection_type: type,
-        username: input.username,
-        password: input.password,
-        save_password: "0",
-        save_user_name: "0",
-        always_up: "0",
-        auto_connect: "0",
-        certificate: ""
-      }));
-      process.stdout.write(String(result));
-    })().catch(() => {
-      process.stdout.write("FAIL");
-    });
-    """
-
-    static func nodeBinary() -> String? {
-        ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }
-    }
-
-    static func nodeArguments(binary: String) -> [String] {
-        [binary, "-e", script]
     }
 
     static func hasLogin() -> Bool { savedLogin() != nil }
@@ -84,159 +31,131 @@ enum FortiClient {
         Credentials.load(file: credentialPath)
     }
 
-    /// 图上预先填的用户名。密码不从 FortiClient 的配置里读。
-    static func suggestedAccount() -> (name: String, user: String) {
-        if let saved = savedLogin() {
-            return (saved.host, saved.user)
-        }
-        return profileAccount()
-    }
-
-    static func save(user: String, password: String?) throws {
-        let profile = profileAccount()
-        let host = profile.name.isEmpty ? "FortiClient" : profile.name
-        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = trimmed.isEmpty ? (savedLogin()?.user ?? profile.user) : trimmed
-        let directory = URL(fileURLWithPath: credentialPath).deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try Credentials.update(file: credentialPath, host: host, user: resolved, newPassword: password)
-    }
-
-    static func send(action: String, user: String, password: String) -> Result {
-        guard FileManager.default.fileExists(atPath: addonPath) else { return .noAddon }
-        guard let binary = nodeBinary() else { return .noNode }
-        if action == "connect", user.isEmpty || password.isEmpty { return .failed }
-        // ConnectTunnel 必须在 FortiClient 主程序已注册时才回 ["1"]；只开 FortiTray 会得到 ["0"]。
-        ensureMessenger(forceRestart: false)
-        let first = invoke(binary: binary, action: action, user: user, password: password)
-        if first == .accepted { return .accepted }
-        if first == .rejected || first == .failed {
-            ensureMessenger(forceRestart: true)
-            return invoke(binary: binary, action: action, user: user, password: password)
-        }
-        return first
-    }
-
-    private static func invoke(binary: String, action: String, user: String, password: String) -> Result {
-        let body: [String: String] = [
-            "action": action,
-            "username": user,
-            "password": password,
-            "name": profileAccount().name,
-        ]
-        guard let stdin = try? JSONSerialization.data(withJSONObject: body) else { return .failed }
-        let result = Shell.run(
-            binary,
-            Array(nodeArguments(binary: binary).dropFirst()),
-            stdin: stdin,
-            timeout: 20,
-            environment: ["FCT_ADDON": addonPath]
-        )
-        let text = result.stdout + result.stderr
-        if text.contains("[\"1\"]") { return .accepted }
-        if text.contains("NEEDLOGIN") || text.contains("[\"0\"]") { return .rejected }
-        return .failed
-    }
-
-    static func recentLoginRejected() -> Bool {
-        let path = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Fortinet/FortiClient/Logs/fortitray.log")
-        let text = Shell.tail(path: path, lines: 40)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
-        formatter.dateFormat = "yyyyMMdd HH:mm:ss"
-        let cutoff = Date().addingTimeInterval(-40)
-        for raw in text.split(whereSeparator: \.isNewline) {
-            let line = String(raw)
-            guard line.contains("Permission denied") || line.contains("Login failed") else { continue }
-            let stamp = String(line.prefix(17))
-            if let date = formatter.date(from: stamp), date >= cutoff { return true }
-        }
-        return false
-    }
-
-    private static func ensureMessenger(forceRestart: Bool = false) {
-        ensureTray(forceRestart: forceRestart)
-        ensureMainApp()
-    }
-
-    private static func ensureTray(forceRestart: Bool = false) {
-        let socket = "/tmp/fctvpnctl.sock_\(getuid())"
-        if !forceRestart, socketAccepts(socket) { return }
-        for proc in Shell.processes() {
-            let cmd = proc.command
-            guard cmd.contains("/FortiTray.app/") || cmd.hasSuffix("/FortiTray") || cmd.contains("FortiTray.app/Contents/MacOS/FortiTray") else {
-                continue
-            }
-            _ = Darwin.kill(proc.pid, SIGTERM)
-        }
-        Thread.sleep(forTimeInterval: 0.4)
-        try? FileManager.default.removeItem(atPath: socket)
-        guard FileManager.default.fileExists(atPath: trayApp) else { return }
-        _ = Shell.run("/usr/bin/open", ["-g", trayApp], timeout: 8)
-        let deadline = Date().addingTimeInterval(10)
-        while Date() < deadline {
-            if socketAccepts(socket) { return }
-            Thread.sleep(forTimeInterval: 0.3)
-        }
-    }
-
-    private static func ensureMainApp() {
-        let isGUI: (Proc) -> Bool = { proc in
-            proc.command.contains("/FortiClient.app/Contents/MacOS/FortiClient")
-                && !proc.command.contains("FortiClientAgent")
-                && !proc.command.contains("FortiTray")
-        }
-        if !Shell.processes().contains(where: isGUI) {
-            _ = Shell.run("/usr/bin/open", ["-g", "-a", "FortiClient"], timeout: 8)
-        }
-        // 主程序向 servctl 注册需要一点时间；注册前 ConnectTunnel 只会回 ["0"]。
-        let deadline = Date().addingTimeInterval(8)
-        while Date() < deadline {
-            if Shell.processes().contains(where: isGUI) {
-                Thread.sleep(forTimeInterval: 1.5)
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.3)
-        }
-    }
-
-    private static func socketAccepts(_ path: String) -> Bool {
-        guard FileManager.default.fileExists(atPath: path) else { return false }
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
-        path.withCString { src in
-            withUnsafeMutablePointer(to: &addr.sun_path) { dst in
-                dst.withMemoryRebound(to: CChar.self, capacity: maxLen + 1) { buf in
-                    strncpy(buf, src, maxLen)
-                }
-            }
-        }
-        let ok = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
-            }
-        }
-        return ok
-    }
-
-    private static func profileAccount() -> (name: String, user: String) {
+    static func sslProfiles() -> [FortiClientProfile] {
         let url = URL(fileURLWithPath: profilePlist)
         guard let data = try? Data(contentsOf: url),
               let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              let profiles = root["Profiles"] as? [String: Any],
-              !profiles.isEmpty else {
-            return ("FortiClient", "")
+              let profiles = root["Profiles"] as? [String: Any] else {
+            return []
         }
-        let name = profiles.first { integer((($0.value as? [String: Any])?["VpnType"])) == 0 }?.key
-            ?? profiles.keys.sorted().first
-            ?? "FortiClient"
-        let user = (profiles[name] as? [String: Any])?["User"] as? String ?? ""
-        return (name, user)
+        return profiles.keys.sorted().compactMap { key in
+            guard let item = profiles[key] as? [String: Any],
+                  integer(item["VpnType"]) == 0 else {
+                return nil
+            }
+            let server = (item["Server"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !server.isEmpty else { return nil }
+            let port = integer(item["ServerPort"]) ?? 443
+            let user = (item["User"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let warnInvalid = (integer(item["WarnInvalidServerCertificate"]) ?? 0) != 0
+            return FortiClientProfile(
+                name: key,
+                server: server,
+                port: port > 0 ? port : 443,
+                user: user,
+                warnInvalidCert: warnInvalid
+            )
+        }
+    }
+
+    static func parseHostPort(_ raw: String) -> (host: String, port: Int)? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if let schemeRange = text.range(of: "://") {
+            text = String(text[schemeRange.upperBound...])
+        }
+        if let slash = text.firstIndex(of: "/") {
+            text = String(text[..<slash])
+        }
+        let host: String
+        let port: Int
+        if let colon = text.lastIndex(of: ":") {
+            host = String(text[..<colon])
+            guard let parsedPort = Int(text[text.index(after: colon)...]), (1...65535).contains(parsedPort) else {
+                return nil
+            }
+            port = parsedPort
+        } else {
+            host = text
+            port = 443
+        }
+        guard !host.isEmpty,
+              !host.hasPrefix("-"),
+              host.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }) else {
+            return nil
+        }
+        return (host, port)
+    }
+
+    static func spkiPin(fromPublicKeyPEM pem: String) -> String? {
+        let base64 = pem
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("-----") }
+            .joined()
+        guard !base64.isEmpty, let der = Data(base64Encoded: base64) else { return nil }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        der.withUnsafeBytes { buffer in
+            if let base = buffer.baseAddress {
+                _ = CC_SHA256(base, CC_LONG(buffer.count), &digest)
+            }
+        }
+        return "pin-sha256:" + Data(digest).base64EncodedString()
+    }
+
+    static func fetchServerCertPin(host: String) -> String? {
+        guard let target = parseHostPort(host) else { return nil }
+        let sClient = Shell.run(
+            "/usr/bin/openssl",
+            ["s_client", "-connect", "\(target.host):\(target.port)", "-servername", target.host],
+            stdin: Data(),
+            timeout: 8
+        )
+        let output = sClient.stdout + "\n" + sClient.stderr
+        guard let start = output.range(of: "-----BEGIN CERTIFICATE-----"),
+              let end = output.range(of: "-----END CERTIFICATE-----", range: start.lowerBound..<output.endIndex) else {
+            return nil
+        }
+        let certPEM = String(output[start.lowerBound..<end.upperBound]) + "\n"
+        let pubkey = Shell.run(
+            "/usr/bin/openssl",
+            ["x509", "-pubkey", "-noout"],
+            stdin: Data(certPEM.utf8),
+            timeout: 5
+        )
+        guard pubkey.ok else { return nil }
+        return spkiPin(fromPublicKeyPEM: pubkey.stdout)
+    }
+
+    static func extractServerCertHint(from logText: String) -> String? {
+        guard let range = logText.range(of: "pin-sha256:[A-Za-z0-9+/=]+", options: .regularExpression) else {
+            return nil
+        }
+        return String(logText[range])
+    }
+
+    /// 如果旧的 FortiClient 系统 VPN 隧道还在连接，先尝试用 scutil 断开，不拉起 FortiClient.app。
+    @discardableResult
+    static func disconnectLegacyIfRunning() -> Bool {
+        let status = Engine.systemVPNStatus("VPN")
+        if status != "Connected" { return true }
+        _ = Shell.run("/usr/sbin/scutil", ["--nc", "stop", "VPN"], timeout: 8)
+        let deadline = Date().addingTimeInterval(6)
+        while Date() < deadline {
+            if Engine.systemVPNStatus("VPN") != "Connected" { return true }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        return Engine.systemVPNStatus("VPN") != "Connected"
+    }
+
+    /// 迁移旧版 credentials/forticlient：若 host 还是配置名（不含 . 或 :），改为实际服务器 URL，保留账号和密码。
+    static func migrateCredentialIfNeeded(hostURL: String) {
+        guard let saved = savedLogin(),
+              !saved.host.contains("."),
+              !saved.host.contains(":") else {
+            return
+        }
+        try? Credentials.update(file: credentialPath, host: hostURL, user: saved.user, newPassword: nil)
     }
 
     private static func integer(_ value: Any?) -> Int? {

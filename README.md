@@ -10,7 +10,7 @@ This computer → (Shadowrocket) → VPN → jump host → intranet services
 
 It puts three things on one map:
 
-- **VPN**: connects to AnyConnect VPNs with `openconnect` and reconnects automatically when the link drops.
+- **VPN**: connects to AnyConnect and Fortinet SSL VPNs with `openconnect` and reconnects automatically when the link drops (multiple concurrent connections on macOS).
 - **SSH tunnels**: forwards intranet services to local ports through a jump host. Each forward can be switched on and off on its own.
 - **Status**: see at a glance whether each node is up, and which hop is broken.
 
@@ -73,7 +73,7 @@ The password is only stored in the credential file on this computer: `~/.interna
 | Multiple VPNs and jump hosts | Choose which VPN each jump host sits behind and which jump host each forward uses |
 | Upstream | Mark that a VPN's traffic first goes through another VPN (such as Shadowrocket). Only affects the map and status, not the connection |
 | Auto-reconnect | Separate switches for the VPN and tunnels. Restarts only after 2 consecutive failures; the count and interval are configurable |
-| System VPNs (macOS only) | Detects Shadowrocket and FortiClient, shows their status, and opens or quits them |
+| System VPNs (macOS only) | Detects Shadowrocket and shows its status; imports/migrates FortiClient SSL VPN profiles to native `openconnect --protocol=fortinet` without launching `FortiClient.app` |
 | Import / Export | Export the config as JSON or import it from a file. VPN accounts and SSH private keys can be included, so importing on another computer (macOS or Windows) just works. Imports are previewed and validated, and the current config is backed up before it's replaced |
 | Launch at login | A switch in Settings that opens the app after login (it doesn't connect by itself). On Windows it starts in the notification area |
 | Logs | A separate window with VPN, tunnel and install (on Windows: app) logs; passwords never appear in them |
@@ -99,7 +99,7 @@ Closing the window only hides it; connections and auto-reconnect keep running. *
 Only the macOS version supports them; the Windows version leaves them out when importing a config.
 
 - **Shadowrocket** is an iOS app on the Mac and has no command-line switch. The map shows whether it's connected; Connect / Disconnect opens the app, and you toggle it there.
-- **FortiClient** connections rely on its private components and may break after a FortiClient update. If it isn't installed, it doesn't appear on the map.
+- **FortiClient** SSL VPN profiles are imported or migrated directly to native `openconnect --protocol=fortinet` on macOS (supporting custom `pin-sha256` server certificate pins and automatic macOS split-DNS registration), without launching `FortiClient.app` or relying on its private Electron components. If it isn't installed, it doesn't appear on the map.
 
 ## Configuration
 
@@ -120,6 +120,8 @@ Accounts, jump hosts and forwards are edited in the main window's inspector; hea
 | `vpnFailThreshold` / `tunnelFailThreshold` | Consecutive failures before restarting, at least 1 |
 | `jumps[].vpnID` | Which VPN this jump host sits behind; when connecting a tunnel and the jump host is unreachable, this VPN is connected first |
 | `vpns[].viaID` | Which VPN this VPN's traffic goes through first. Only affects the map |
+| `vpns[].vpnProtocol` | `openconnect` protocol on macOS: `anyconnect` (default) or `fortinet` |
+| `vpns[].serverCert` | Optional server certificate fingerprint (`pin-sha256:...`) for self-signed VPN gateways |
 | `forwards[].check` | `http` (default, makes one HTTP request end to end) or `tcp` (only checks the local port, for databases, SSH and other non-HTTP targets) |
 | `forwards[].openHost` | Host name used when opening the forward in a browser; empty means `127.0.0.1` |
 | `openconnectPath` / `autosshPath` | Executable locations on macOS; default to the Homebrew paths on Apple Silicon. The Windows version doesn't use them and keeps them as they are |
@@ -156,7 +158,6 @@ The interface and workflow are the same; these parts follow each system's conven
 
 Both:
 
-- Only one `openconnect` connection at a time: connecting another VPN disconnects the current one first.
 - Opening the app at login doesn't mean connecting automatically; turn on auto-reconnect on each node for that.
 - The installers aren't signed; see [Install](#install).
 
@@ -167,6 +168,7 @@ macOS:
 
 Windows:
 
+- Only one `openconnect` connection at a time: connecting another VPN disconnects the current one first.
 - Only x64 builds are published.
 - Local port 80 is often taken by IIS / http.sys (PID 4). If a forward can't start, the message names the program holding the port; move the forward to a port like 8080.
 - Uninstalling disconnects everything and removes the background service; the config and accounts in `%APPDATA%\NetLink` are kept.

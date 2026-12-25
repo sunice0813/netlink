@@ -72,11 +72,6 @@ struct ContentView: View {
         .sheet(item: $pathEdit) { kind in
             PathConfigSheet(model: model, kind: kind).themed()
         }
-        .sheet(isPresented: $model.fortiPrompt, onDismiss: {
-            model.fortiConnectAfterSave = false
-        }) {
-            FortiAccountSheet(model: model).themed()
-        }
     }
 
     private var summary: String {

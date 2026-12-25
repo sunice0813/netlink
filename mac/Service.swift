@@ -99,6 +99,10 @@ enum Service {
         var tunnelRestarts = 0
         var vpnNotBefore = Date.distantPast
         var tunnelNotBefore = Date.distantPast
+        var extraLastCheck: [UUID: Date] = [:]
+        var extraFails: [UUID: Int] = [:]
+        var extraRestarts: [UUID: Int] = [:]
+        var extraNotBefore: [UUID: Date] = [:]
         var idleSince: Date?
 
         // 配置按修改时间缓存，文件没动就不用每秒重新读盘解码。
@@ -122,11 +126,18 @@ enum Service {
             guard let config = currentConfig() else { return false }
             let now = Date()
             let vpnFlag = Engine.flag(config.vpnWatchdogFile)
+            let extraVPNs = config.vpns.filter { profile in
+                profile.isOpenConnect
+                    && profile.id != VPNProfile.primary
+                    && Engine.flag(Engine.vpnWatchdogFile(for: profile, config: config))
+            }
             let tunnelFlag = Engine.flag(config.tunnelWatchdogFile)
-            let vpnDue = vpnFlag && now.timeIntervalSince(lastVPN) >= Double(max(config.vpnWatchdogInterval, 5))
+            let interval = Double(max(config.vpnWatchdogInterval, 5))
+            let vpnDue = vpnFlag && now.timeIntervalSince(lastVPN) >= interval
+            let extraDue = extraVPNs.filter { now.timeIntervalSince(extraLastCheck[$0.id] ?? .distantPast) >= interval }
             let tunnelDue = tunnelFlag && now.timeIntervalSince(lastTunnel) >= Double(max(config.tunnelWatchdogInterval, 5))
 
-            if !vpnFlag && !tunnelFlag {
+            if !vpnFlag && extraVPNs.isEmpty && !tunnelFlag {
                 if idleSince == nil { idleSince = now }
                 if let idleSince, now.timeIntervalSince(idleSince) > 3 {
                     Engine.emit(tr("守护标记已清除，后台服务退出", "Watchdog flags cleared, background service exiting"))
@@ -136,7 +147,7 @@ enum Service {
             }
             idleSince = nil
             // 每秒起一次 ps 太浪费，只在真要检查的时候才看进程。
-            guard vpnDue || tunnelDue else { return false }
+            guard vpnDue || !extraDue.isEmpty || tunnelDue else { return false }
             let procs = Shell.processes()
             let shellVPN = procs.contains { Engine.isShellWatchdog($0.command, marker: "_vpn_watchdog") }
             let shellTunnel = procs.contains { Engine.isShellWatchdog($0.command, marker: "_tunnel_watchdog") }
@@ -160,6 +171,33 @@ enum Service {
                             vpnRestarts += 1
                             vpnNotBefore = Date().addingTimeInterval(Engine.restartDelay(afterAttempts: vpnRestarts))
                             Thread.sleep(forTimeInterval: 10)
+                        }
+                    }
+                }
+            }
+
+            for profile in extraDue {
+                extraLastCheck[profile.id] = now
+                let logPath = Engine.vpnLogFile(for: profile, config: config)
+                if Engine.openConnectPID(for: profile, config: config, procs: procs) != nil {
+                    extraFails[profile.id] = 0
+                    extraRestarts[profile.id] = 0
+                    extraNotBefore[profile.id] = .distantPast
+                } else {
+                    let fails = (extraFails[profile.id] ?? 0) + 1
+                    extraFails[profile.id] = fails
+                    Engine.emitLog(logPath, tr("\(profile.name) 健康检查失败（\(fails)/\(config.vpnFailThreshold)）", "\(profile.name) health check failed (\(fails)/\(config.vpnFailThreshold))"))
+                    if Engine.shouldRestart(flag: true, shell: false, healthy: false, fails: fails, threshold: config.vpnFailThreshold) {
+                        let notBefore = extraNotBefore[profile.id] ?? .distantPast
+                        if now < notBefore {
+                            Engine.emitLog(logPath, tr("\(profile.name) 重连退避中，\(Int(notBefore.timeIntervalSince(now))) 秒后再试", "\(profile.name) reconnect backing off, retrying in \(Int(notBefore.timeIntervalSince(now)))s"))
+                        } else {
+                            Engine.restartVPNProfilePreservingFlag(profile: profile, config: config)
+                            extraFails[profile.id] = 0
+                            let attempts = (extraRestarts[profile.id] ?? 0) + 1
+                            extraRestarts[profile.id] = attempts
+                            extraNotBefore[profile.id] = Date().addingTimeInterval(Engine.restartDelay(afterAttempts: attempts))
+                            Thread.sleep(forTimeInterval: 5)
                         }
                     }
                 }

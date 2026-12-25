@@ -354,17 +354,18 @@ struct NodeLook {
             return NodeLook(symbol: "laptopcomputer", title: model.config.machineName, detail: tr("这台 Mac", "This Mac"), tint: theme.text, status: theme.ok, on: true)
         case .vpn(let profile):
             let on = model.isOn(profile)
+            let isPrimary = profile.id == VPNProfile.primary
             let detail: String
             if profile.isSystemVPN {
                 detail = on ? tr("已连接", "Connected") : tr("未连接", "Disconnected")
             } else if on {
-                detail = model.vpn.phase.title
+                detail = isPrimary ? model.vpn.phase.title : tr("已连接", "Connected")
             } else {
                 let host = model.vpnHost(profile)
                 detail = host.isEmpty ? tr("未设置", "Not set") : host
             }
             let brand = vpnBrand(profile)
-            let status: Color = !on ? theme.muted : (profile.isSystemVPN || model.vpn.phase == .up ? theme.ok : theme.warn)
+            let status: Color = !on ? theme.muted : (isPrimary ? (model.vpn.phase == .up ? theme.ok : theme.warn) : theme.ok)
             return NodeLook(symbol: vpnSymbol(profile), iconFile: Engine.systemVPNAppPath(kind: profile.kind), title: profile.name, detail: detail, tint: on ? brand : theme.muted, status: status, on: on)
         case .jump(let jump):
             let on = model.isOn(jump)
@@ -398,13 +399,13 @@ struct NodeLook {
 
     static func vpnSymbol(_ profile: VPNProfile) -> String {
         if profile.isShadowrocket { return "paperplane" }
-        if profile.isForticlient { return "shield.lefthalf.filled" }
+        if profile.isForticlient || profile.isFortinet { return "shield.lefthalf.filled" }
         return "lock.shield"
     }
 
     static func vpnBrand(_ profile: VPNProfile) -> Color {
         if profile.isShadowrocket { return Color(nsColor: .systemOrange) }
-        if profile.isForticlient { return Color(nsColor: .systemRed) }
+        if profile.isForticlient || profile.isFortinet { return Color(nsColor: .systemRed) }
         return Color(nsColor: .systemBlue)
     }
 
