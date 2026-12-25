@@ -56,8 +56,18 @@ enum SelfTest {
             return made
         }()
         let args = Engine.openConnectArguments(host: "https://vpn.example", user: "alice", pidFile: "/tmp/p", timeout: 30)
-        check("openconnect uses stdin password", args.contains("--passwd-on-stdin") && args.contains("--background"))
+        check("openconnect uses stdin password", args.contains("--passwd-on-stdin") && args.contains("--background") && args.contains("--non-inter"))
         check("password stays out of argv", !args.joined(separator: " ").contains("s3cret"))
+        let fortiOCArgs = Engine.openConnectArguments(
+            host: "https://203.0.113.10:433",
+            user: "alice",
+            pidFile: "/tmp/f.pid",
+            timeout: 30,
+            vpnProtocol: "fortinet",
+            serverCert: "pin-sha256:AAAA="
+        )
+        check("fortinet openconnect args", fortiOCArgs.contains("--protocol=fortinet") && fortiOCArgs.contains("--servercert=pin-sha256:AAAA=") && fortiOCArgs.contains("--passwd-on-stdin"))
+        check("fortinet password stays out of argv", !fortiOCArgs.joined(separator: " ").contains("s3cret"))
         let forwardArgs = Engine.autosshArguments(config: config)
         check("autossh forwards", forwardArgs.contains("80:10.0.0.10:80") && forwardArgs.contains("8080:10.0.0.11:80"))
         let oneForward = Engine.autosshArguments(config: config, forwards: [sample[0]])
@@ -123,7 +133,10 @@ enum SelfTest {
         check("via upstream lookup", chained.upstreamIDs(of: VPNProfile.primary) == [VPNProfile.shadowrocket] && chained.upstreamIDs(of: VPNProfile.shadowrocket).isEmpty)
         check("via encodes and decodes", (try? JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(chained)))?.vpns.first?.viaID == VPNProfile.shadowrocket)
         let oldVPN = try? JSONDecoder().decode(VPNProfile.self, from: Data(#"{"id":"B1000000-0000-4000-8000-000000000001","name":"VPN","credentialFile":"~/.internalvpn"}"#.utf8))
-        check("old vpn profile stays openconnect", oldVPN?.kind == "openconnect" && oldVPN?.isShadowrocket == false)
+        check("old vpn profile stays openconnect", oldVPN?.kind == "openconnect" && oldVPN?.isShadowrocket == false && oldVPN?.effectiveProtocol == "anyconnect" && oldVPN?.serverCert == "")
+        let fortiVPN = VPNProfile(id: VPNProfile.forticlient, name: "DK", credentialFile: "~/.dk", kind: "openconnect", serviceName: "", vpnProtocol: "fortinet", serverCert: "pin-sha256:abc=")
+        let fortiRoundTrip = (try? JSONEncoder().encode(fortiVPN)).flatMap { try? JSONDecoder().decode(VPNProfile.self, from: $0) }
+        check("fortinet vpn profile roundtrip", fortiRoundTrip?.isFortinet == true && fortiRoundTrip?.serverCert == "pin-sha256:abc=")
 
         let encoded = try? JSONEncoder().encode(config)
         let decoded = encoded.flatMap { try? JSONDecoder().decode(AppConfig.self, from: $0) }
@@ -151,6 +164,7 @@ enum SelfTest {
 
         // 进程识别：只认程序本身，不认参数里碰巧出现的字符串
         check("openconnect by executable", Engine.isOpenConnect("/opt/homebrew/bin/openconnect --protocol=anyconnect vpn.example --background"))
+        check("openconnect fortinet recognized", Engine.isOpenConnect("/opt/homebrew/bin/openconnect --protocol=fortinet https://203.0.113.10:433 --background"))
         check("editor on a file is not openconnect", !Engine.isOpenConnect("vim /tmp/openconnect-anyconnect.conf"))
         let ourLog = PathExpander.expand(config.tunnelLogFile)
         let ours = Proc(pid: 5, command: "/opt/homebrew/bin/autossh -M 0 -f -N -E \(ourLog) -i /k -L 80:10.0.0.10:80 user@jump.example.com")
@@ -203,6 +217,12 @@ enum SelfTest {
         evil = config
         evil.jumps[0].host = "-oProxyCommand=sh@x"
         check("config check rejects option-like jump host", !ConfigCheck.issues(evil).isEmpty)
+        evil = config
+        evil.vpns[0].vpnProtocol = "bogus"
+        check("config check rejects invalid vpn protocol", !ConfigCheck.issues(evil).isEmpty)
+        evil = config
+        evil.vpns[0].serverCert = "--bad cert"
+        check("config check rejects malformed server cert", !ConfigCheck.issues(evil).isEmpty)
         check("default config passes its own checks", ConfigCheck.issues(AppConfig()).isEmpty)
 
         // 凭据文件：一开始就是 0600，换行会被拒绝
@@ -244,9 +264,12 @@ enum SelfTest {
         check("file lock excludes threads", !overlapped)
 
         // 配置导入导出
-        if let exported = try? ConfigTransfer.export(config),
+        var transferConfig = config
+        transferConfig.vpns.append(VPNProfile(id: VPNProfile.forticlient, name: "DK", credentialFile: "~/.dk", kind: "openconnect", vpnProtocol: "fortinet", serverCert: "pin-sha256:xyz="))
+        if let exported = try? ConfigTransfer.export(transferConfig),
            let back = try? ConfigTransfer.parse(exported) {
-            check("export then import round trips", back.config == config && back.issues.isEmpty)
+            check("export then import round trips", back.config == transferConfig && back.issues.isEmpty)
+            check("export preserves fortinet fields", back.config.vpns.last?.isFortinet == true && back.config.vpns.last?.serverCert == "pin-sha256:xyz=")
             check("export has no password", !(String(data: exported, encoding: .utf8) ?? "").contains("password"))
         } else {
             check("export then import round trips", false)
@@ -345,21 +368,26 @@ enum SelfTest {
         check("shell stdin reaches child", stdinProbe.ok && stdinProbe.stdout.contains("FORTI-IN"))
         check("vpn host key strips url", Engine.vpnHostKey("https://vpn.techtanium.com") == "vpn.techtanium.com")
         check("vpn host key keeps host", Engine.vpnHostKey("vpn.techtanium.com") == "vpn.techtanium.com")
-        let fortiArgs = FortiClient.nodeArguments(binary: "/opt/homebrew/bin/node")
-        let fortiSecret = "forti-secret-sample"
-        let fortiPayload = (try? JSONSerialization.data(withJSONObject: [
-            "action": "connect", "username": "alice", "password": fortiSecret,
-        ])) ?? Data()
-        let fortiPayloadText = String(data: fortiPayload, encoding: .utf8) ?? ""
-        check("forticlient argv hides password", !fortiArgs.joined(separator: " ").contains(fortiSecret))
-        check("forticlient payload stays on stdin", fortiPayloadText.contains(fortiSecret) && fortiPayloadText.contains("\"password\""))
-        check(
-            "forticlient script talks to messenger",
-            FortiClient.script.contains("ConnectTunnel")
-                && FortiClient.script.contains("DisconnectTunnel")
-                && FortiClient.script.contains("SetGuiHandle")
-                && !FortiClient.script.contains("console.log")
+        check("vpn host key preserves port", Engine.vpnHostKey("https://203.0.113.10:433/remote/login") == "203.0.113.10:433")
+        check("forticlient parse host port url", FortiClient.parseHostPort("https://203.0.113.10:433/x")?.port == 433 && FortiClient.parseHostPort("https://203.0.113.10:433/x")?.host == "203.0.113.10")
+        check("forticlient parse host port default", FortiClient.parseHostPort("vpn.example.com")?.port == 443)
+        check("forticlient parse host rejects flag", FortiClient.parseHostPort("-evil.example.com:443") == nil)
+        let samplePubKey = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+        check("forticlient spki pin deterministic", FortiClient.spkiPin(fromPublicKeyPEM: samplePubKey) == "pin-sha256:cJ6AyISHokEeHuTfufIqhhSS0gxHZRUMDHlKvXD4FHw=")
+        check("forticlient extract cert hint", FortiClient.extractServerCertHint(from: "use --servercert pin-sha256:abc+/123=") == "pin-sha256:abc+/123=")
+        check("posix quote escapes single quote", Engine.posixQuote("/a/b'c d") == "'/a/b'\\''c d'")
+        let spacedArgs = Engine.openConnectArguments(
+            host: "https://203.0.113.10:433",
+            user: "alice",
+            pidFile: "/Users/x/Application Support/p.pid",
+            timeout: 30,
+            vpnProtocol: "fortinet",
+            serverCert: "pin-sha256:AAAA=",
+            script: "'/Applications/My App.app/vpnc-script-netlink.sh' '/opt/homebrew/etc/vpnc/vpnc-script' '/Users/x/Application Support/a.log'"
         )
+        check("script argument appended after host", spacedArgs.contains { $0.hasPrefix("--script=") })
+        let spacedCmd = "/opt/homebrew/bin/openconnect " + spacedArgs.joined(separator: " ")
+        check("host parsed despite spaced script", Engine.hostInOpenConnect(spacedCmd) == "203.0.113.10:433")
         check("shadowrocket app path", Engine.systemVPNAppPath(kind: "shadowrocket") == "/Applications/Shadowrocket.app")
         check("forticlient app path", Engine.systemVPNAppPath(kind: "forticlient") == "/Applications/FortiClient.app")
         if FileManager.default.fileExists(atPath: "/Applications/FortiClient.app") {

@@ -10,7 +10,7 @@ macOS 和 Windows 上的小工具，用来管理访问公司内网的这条链�
 
 它把三件事放在一张图里：
 
-- **VPN**：用 `openconnect` 连接 AnyConnect 协议的 VPN，掉线自动重连。
+- **VPN**：用 `openconnect` 连接 AnyConnect 和 Fortinet SSL VPN，掉线自动重连（macOS 上支持多个 OpenConnect VPN 同时在线）。
 - **SSH 隧道**：通过跳板机把内网服务转发到本机端口，每条转发单独开关。
 - **状态**：每个节点是否在线一眼可见，哪一环断了直接看图。
 
@@ -73,7 +73,7 @@ SSH 隧道用的是 Windows 自带的 OpenSSH 客户端（`ssh.exe`）。如果�
 | 多个 VPN 和跳板 | 一个跳板挂在哪个 VPN 下、一条转发走哪台跳板，都可以单独设置 |
 | 上游关系 | 可以标出某个 VPN 的流量先经过另一个 VPN（例如 Shadowrocket）。只影响画图和状态显示，不改连接 |
 | 自动重连 | VPN 和隧道各有开关。连续失败 2 次才重启，次数和间隔可配置 |
-| 系统 VPN（仅 macOS） | 能识别 Shadowrocket 和 FortiClient，显示状态、打开和退出应用 |
+| 系统 VPN（仅 macOS） | 识别 Shadowrocket 并显示状态；自动导入/迁移 FortiClient SSL VPN 配置为原生 `openconnect --protocol=fortinet`，无需启动 `FortiClient.app` |
 | 导入导出 | 把配置导出成 JSON，或从文件导入。可以连 VPN 账号和 SSH 私钥一起带走，换一台机器（macOS 或 Windows）导入就能用。导入前先预览并校验，替换前自动备份 |
 | 开机启动 | 设置里的开关，登录后自动打开本应用（不会自动连接）。Windows 上会直接待在通知区域 |
 | 日志 | 单独的日志窗口，分 VPN、隧道和安装（Windows 上是「应用」）三类，密码不会出现在里面 |
@@ -99,7 +99,7 @@ SSH 隧道用的是 Windows 自带的 OpenSSH 客户端（`ssh.exe`）。如果�
 只有 macOS 版支持，Windows 版导入配置时会去掉它们。
 
 - **Shadowrocket** 在 Mac 上是 iOS 应用，没有命令行开关。图上能显示它是否已连接，「连接/断开」会打开应用，开关要在里面点。
-- **FortiClient** 的连接依赖它自带的非公开组件，FortiClient 升级后可能失效。没有安装则不会出现在图上。
+- **FortiClient** 在 macOS 上会直接导入/迁移 SSL VPN 配置为原生 `openconnect --protocol=fortinet`（支持 `pin-sha256` 证书指纹和 macOS 拆分 DNS 自动注册），不再需要启动 `FortiClient.app` 或依赖它的非公开组件。没有安装则不会出现在图上。
 
 ## 配置
 
@@ -120,6 +120,8 @@ SSH 隧道用的是 Windows 自带的 OpenSSH 客户端（`ssh.exe`）。如果�
 | `vpnFailThreshold` / `tunnelFailThreshold` | 连续失败几次才重启，至少 1 |
 | `jumps[].vpnID` | 这台跳板挂在哪个 VPN 下；连隧道时跳板不通会先连这个 VPN |
 | `vpns[].viaID` | 这个 VPN 的流量先经过哪个 VPN。只影响画图 |
+| `vpns[].vpnProtocol` | macOS 上 `openconnect` 使用的协议：`anyconnect`（默认）或 `fortinet` |
+| `vpns[].serverCert` | 可选的服务端证书指纹（`pin-sha256:...`），用于自签名证书网关 |
 | `forwards[].check` | `http`（默认，请求一次 HTTP，端到端）或 `tcp`（只看本地端口，给数据库、SSH 等非 HTTP 目标用） |
 | `forwards[].openHost` | 点击转发节点在浏览器里打开时用的主机名，空则用 `127.0.0.1` |
 | `openconnectPath` / `autosshPath` | macOS 上的可执行文件位置，默认是 Homebrew 在 Apple Silicon 上的路径。Windows 版不用，原样保留 |
@@ -156,7 +158,6 @@ SSH 隧道用的是 Windows 自带的 OpenSSH 客户端（`ssh.exe`）。如果�
 
 通用：
 
-- 同一时间只有一个 `openconnect` 连接：连另一个 VPN 会先断开当前的。
 - 登录后自动打开应用不等于自动连接；要自动恢复连接，打开各节点的自动重连。
 - 安装包都没有签名，见上面的「安装」。
 
@@ -167,6 +168,7 @@ macOS：
 
 Windows：
 
+- 同一时间只有一个 `openconnect` 连接：连另一个 VPN 会先断开当前的。
 - 只发布 x64 版本。
 - 本机 80 端口常被 IIS / http.sys 占用（PID 4）。转发连不上时，提示里会写出占用端口的程序，可以把转发改到 8080 这类端口。
 - 卸载会断开连接、删除后台服务；`%APPDATA%\NetLink` 里的配置和账号会保留。

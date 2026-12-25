@@ -10,8 +10,8 @@ permissions:
 
 jobs:
   build:
-    # 用 Xcode 16 的 SDK 编；build.sh 里固定了最低 macOS 14，产物照样能在 14 上跑。
-    runs-on: macos-15
+    # 使用 macos-latest 托管机；build.sh 里固定了最低 macOS 14，产物照样能在 14 上跑。
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: 工具链
