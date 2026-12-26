@@ -25,6 +25,7 @@ swiftc -parse-as-library -O -swift-version 5 \
   -o "$BUILD_DIR/$EXEC_NAME"
 
 echo "▸ 自检"
+/bin/sh "$APP_DIR/scripts/test-vpn-routes.sh"
 "$BUILD_DIR/$EXEC_NAME" --self-test | grep -v '^ok' || true
 "$BUILD_DIR/$EXEC_NAME" --self-test >/dev/null
 

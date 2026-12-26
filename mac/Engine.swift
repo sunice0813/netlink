@@ -164,7 +164,8 @@ enum Engine {
         timeout: Int,
         vpnProtocol: String = "anyconnect",
         serverCert: String = "",
-        script: String? = nil
+        script: String? = nil,
+        resolve: String? = nil
     ) -> [String] {
         var args = [
             "--protocol=\(vpnProtocol)",
@@ -176,6 +177,7 @@ enum Engine {
             "--passwd-on-stdin",
             "--reconnect-timeout=\(timeout)",
         ]
+        if let resolve { args.append("--resolve=\(resolve)") }
         let trimmedCert = serverCert.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedCert.isEmpty {
             args.append("--servercert=\(trimmedCert)")
@@ -984,6 +986,15 @@ enum Engine {
         // --passwd-on-stdin 读的是标准输入的第一行，用户名已经由 --user 给了。
         let payload = Data("\(credential.password)\n".utf8)
         emitLog(logPath, tr("开始连接 \(profile.name)", "Connecting \(profile.name)"))
+        let resolve: String?
+        switch VPNEndpoint.resolve(credential.host, log: { emitLog(logPath, $0) }) {
+        case .system: resolve = nil
+        case .override(let mapping): resolve = mapping
+        case .unavailable:
+            emitLog(logPath, tr("VPN 域名返回虚拟 IP，物理网络 DNS 未返回可用地址。请检查网络或在代理中排除此域名。",
+                                "VPN hostname returned a fake IP and physical DNS provided no usable address. Check connectivity or exclude this hostname from fake DNS."))
+            return .failed
+        }
         let result = Shell.run(
             config.openconnectPath,
             openConnectArguments(
@@ -993,7 +1004,8 @@ enum Engine {
                 timeout: config.reconnectTimeout,
                 vpnProtocol: profile.effectiveProtocol,
                 serverCert: profile.serverCert,
-                script: vpncWrapperScript(config: config, logPath: logPath)
+                script: vpncWrapperScript(config: config, logPath: logPath),
+                resolve: resolve
             ),
             stdin: payload,
             sudo: true,

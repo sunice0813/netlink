@@ -58,6 +58,53 @@ enum SelfTest {
         let args = Engine.openConnectArguments(host: "https://vpn.example", user: "alice", pidFile: "/tmp/p", timeout: 30)
         check("openconnect uses stdin password", args.contains("--passwd-on-stdin") && args.contains("--background") && args.contains("--non-inter"))
         check("password stays out of argv", !args.joined(separator: " ").contains("s3cret"))
+        let scoped = """
+        DNS configuration (for scoped queries)
+        resolver #1
+          nameserver[0] : 192.0.2.1
+          if_index : 7 (en7)
+        resolver #2
+          nameserver[0] : 198.18.0.2
+          if_index : 8 (utun2)
+        """
+        check("static network DNS stays scoped", VPNEndpoint.scopedDNS(scoped, device: "en7") == ["192.0.2.1"])
+        let endpoint = "https://vpn.example:8443/team"
+        var calls: [String] = []
+        var systemIP = "198.19.255.254"
+        var answer = "203.0.113.9"
+        let lookup: VPNEndpoint.Query = { path, input in
+            calls.append(input.joined(separator: " "))
+            switch path {
+            case "/usr/bin/dscacheutil": return "ip_address: \(systemIP)"
+            case "/usr/sbin/scutil": return "Network interfaces: utun5 en7"
+            case "/usr/sbin/ipconfig": return input.last == "router" ? "192.0.2.1" : "198.18.0.2 192.0.2.2"
+            case "/usr/bin/dig": return input.first == "@192.0.2.1" ? "alias.example.\n\(answer)\n" : "198.18.0.4"
+            case "/sbin/route": return "destination: 203.0.113.9\ngateway: 192.0.2.254\ninterface: en7"
+            default: return ""
+            }
+        }
+        var diagnostics: [String] = []
+        func resolveTest(_ host: String) -> VPNEndpoint.Decision {
+            VPNEndpoint.resolve(host, run: lookup) { diagnostics.append($0) }
+        }
+        check("literal addresses skip DNS", resolveTest("203.0.113.10:433") == .system &&
+              resolveTest("https://[2001:db8::1]/vpn") == .system && calls.isEmpty)
+        check("fake DNS fallback", resolveTest(endpoint) == .override("vpn.example:203.0.113.9"))
+        check("physical network only", calls.contains("getoption en7 router") &&
+              !calls.contains { $0.contains("utun") || $0.hasPrefix("@198.18.") })
+        check("gateway mismatch logged", diagnostics.last?.contains("192.0.2.254") == true)
+        answer = "203.0.113.11"
+        check("resolve again on reconnect", resolveTest("vpn.example") == .override("vpn.example:203.0.113.11"))
+        answer = "198.18.0.1"
+        check("never forward synthetic answer", resolveTest(endpoint) == .unavailable)
+        calls.removeAll()
+        systemIP = "198.20.0.1"
+        check("ordinary DNS unchanged", resolveTest(endpoint) == .system && calls.count == 1)
+        let mapped = Engine.openConnectArguments(host: endpoint, user: "alice", pidFile: "/tmp/p", timeout: 30,
+                                                 resolve: "vpn.example:203.0.113.9")
+        check("preserve TLS hostname, port and path", mapped.contains(endpoint) &&
+              mapped.contains("--resolve=vpn.example:203.0.113.9") &&
+              Engine.hostInOpenConnect("openconnect " + mapped.joined(separator: " ")) == "vpn.example:8443")
         let fortiOCArgs = Engine.openConnectArguments(
             host: "https://203.0.113.10:433",
             user: "alice",

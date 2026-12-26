@@ -12,8 +12,81 @@ if [ -z "$REAL_SCRIPT" ] || [ ! -x "$REAL_SCRIPT" ]; then
     exit 1
 fi
 
+# The stock Darwin script deletes the gateway route via the *current*
+# default gateway. After a Wi-Fi change that may differ from the original.
+# Track only a static host route that appeared during our own connect hook.
+route_state=""
+case "$reason" in
+    connect|attempt-reconnect|disconnect)
+        if [ "$(uname -s)" = Darwin ] &&
+           printf '%s\n' "$TUNDEV" | /usr/bin/grep -Eq '^utun[0-9]+$' &&
+           printf '%s\n' "$VPNGATEWAY" | /usr/bin/grep -Eq '^[0-9]+(\.[0-9]+){3}$'; then
+            case "$TUNDEV$VPNGATEWAY" in
+                *[!utn0-9.]*) ;;
+                *) route_state="/var/run/netlink-$TUNDEV-$VPNGATEWAY.route" ;;
+            esac
+        fi
+        ;;
+esac
+
+# Return "none" only for a successful snapshot with no existing host route.
+host_route() {
+    table=$(/usr/sbin/netstat -rn -f inet) || return 1
+    printf '%s\n' "$table" | /usr/bin/awk -v ip="$VPNGATEWAY" '
+        $1 == "Destination" { header=1 }
+        $1 == ip || $1 == ip "/32" {
+            count++
+            if ($3 ~ /H/ && $3 ~ /S/ && $3 ~ /G/ && $4 ~ /^en[0-9]+$/)
+                route=$2 " " $4
+        }
+        END {
+            if (!header) exit 1
+            if (!count) print "none"
+            else if (count == 1 && route) print route
+            else print "other"
+        }'
+}
+
+physical_default() {
+    /usr/sbin/netstat -rn -f inet | /usr/bin/awk '
+        $1 == "default" && $2 ~ /^[0-9.]+$/ && $4 ~ /^en[0-9]+$/ { print $2, $4; exit }'
+}
+
+clear_owned_route() {
+    [ -f "$route_state" ] || return
+    IFS= read -r owned < "$route_state" || return
+    [ "$(host_route)" = "$owned" ] || return
+    current=$(physical_default)
+    if [ "$reason" = attempt-reconnect ]; then
+        [ -n "$current" ] && [ "$current" != "$owned" ] || return
+    fi
+    /sbin/route -n delete -host "$VPNGATEWAY" "${owned% *}" &&
+        /bin/unlink "$route_state"
+}
+
+if [ -n "$route_state" ]; then
+    if [ "$reason" = attempt-reconnect ]; then
+        clear_owned_route
+    fi
+    before=$(host_route)
+    expected=$(physical_default)
+    if [ "$reason" = connect ]; then
+        [ ! -f "$route_state" ] || /bin/unlink "$route_state"
+    fi
+fi
+
 "$REAL_SCRIPT"
 RC=$?
+
+if [ -n "$route_state" ]; then
+    if [ "$reason" = disconnect ]; then
+        clear_owned_route
+        [ ! -f "$route_state" ] || /bin/unlink "$route_state"
+    elif [ "$before" = none ] && [ -n "$expected" ] && [ "$(host_route)" = "$expected" ]; then
+        (umask 077; printf '%s\n' "$expected" > "$route_state")
+    fi
+fi
+
 
 if [ "$RC" -ne 0 ]; then
     exit "$RC"
